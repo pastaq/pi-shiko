@@ -53,8 +53,13 @@ next to `rust.md` and it is picked up automatically.
 ## Install
 
 ```bash
-pi install ./pi-shiko        # or pi -e ./pi-shiko for a one-off trial
+pi install npm:pi-shiko      # from the npm registry, tracked by pi list
 ```
+
+Thereafter `pi update --extensions` reconciles it, `pi list` shows what is
+installed, and `pi remove npm:pi-shiko` takes it out again. Run `/reload` or
+start a new session on any pi that was already open. For a one-off trial
+without installing, run `pi -e ./pi-shiko` from a clone of this repo.
 
 ## What is not ported
 
