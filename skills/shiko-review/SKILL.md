@@ -8,8 +8,9 @@ description: Multi-stage Sashiko-style correctness review of git commits. Use wh
 A port of Sashiko's review protocol into pi. Each stage runs as a fresh
 headless pi subprocess in the target repository, so analysis passes are
 independent and verification cannot inherit the analysis context. Each stage
-keeps its own pi session under the reviewed repo's session directory, so you
-can resume one and see its thinking blocks rendered natively. The final report
+keeps its own pi session under the run directory's sessions folder, so you can
+replay one with pi --resume --session-dir pointing there and see its thinking
+blocks rendered natively. The final report
 lists only findings that survived independent verification, each with
 severity, evidence, and cited code locations.
 
