@@ -38,7 +38,7 @@ normally do. You can also call the tool directly:
 - `stages`: comma-separated subset, e.g. `execution_flow,resources`.
 - `model`: optional pattern for the stage runs; default is the current model.
 
-The run takes minutes in full mode (8 parallel analysis stages, one
+The run takes minutes in full mode (profile stages in parallel, one
 verification stage, one deep pass per contested item). While it runs, the tool
 result shows a live feed: each stage's current thinking tail and the git
 command it is running. Every stage's full thinking and tool trace is persisted

@@ -37,7 +37,9 @@ against commits in the current repository:
 | `cheap` | fold all analysis stages into a single pass (`--cheap` equivalent) |
 | `stages` | run a subset of analysis stages |
 | `model` | model pattern for stage subprocesses |
-| `SHIKO_PARALLEL` | max concurrent stage subprocesses (default 3) |
+| `SHIKO_PARALLEL` | how many stages run at once (default 3) |
+| `SHIKO_MAX_CHILDREN` | global cap on live child processes across all runs (default 3) |
+| `SHIKO_STAGE_TIMEOUT_MIN` | wall clock per stage child in minutes (default 45) |
 
 ## Languages
 

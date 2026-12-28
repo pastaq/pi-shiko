@@ -180,7 +180,12 @@ interface StageActivity {
 
 // Global subprocess budget so concurrent reviews cannot oversubscribe the model or the box.
 const liveChildren = new Set<import("node:child_process").ChildProcess>();
-const MAX_CHILDREN = Number(process.env.SHIKO_MAX_CHILDREN || 3);
+// An env knob must be a finite positive number, a garbage value falls back to the default.
+const num = (v: string | undefined, d: number) => {
+	const n = Number(v);
+	return Number.isFinite(n) && n > 0 ? n : d;
+};
+const MAX_CHILDREN = num(process.env.SHIKO_MAX_CHILDREN, 3);
 let childWaiters: (() => void)[] = [];
 
 function killAllChildren() {
@@ -218,7 +223,7 @@ async function runPi(
 	const args = ["-p", "--session-dir", sessionDir, "--no-skills", "--no-prompt-templates", "--no-context-files", "--mode", "json", "--tools", "read,bash", "--append-system-prompt", sysFile];
 	if (model) args.push("--model", model);
 	args.push(userPrompt);
-	const timeoutMin = Number(process.env.SHIKO_STAGE_TIMEOUT_MIN || 45);
+	const timeoutMin = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45);
 	await acquireChildSlot(signal);
 	return new Promise((resolve, reject) => {
 		// stdin ignored: pi -p waits for EOF on an open piped stdin and would hang.
@@ -371,7 +376,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 		: sh(repo, ["log", "--format=commit %H%n%an <%ae>%n%cd%n%n%B%n", "--date=short", `${base}..${target}`]);
 	const diff = sh(repo, ["diff", "-U40", base, target]);
 	const diffText = `# Commit messages\n\n${messages}\n\n# Diff\n\n${diff}`;
-	const parallel = Number(process.env.SHIKO_PARALLEL || 3);
+	const parallel = num(process.env.SHIKO_PARALLEL, 3);
 	const model = params.model;
 
 	// Live activity feed: per-stage thinking tail and current tool call, repainted through onUpdate.
