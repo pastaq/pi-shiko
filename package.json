@@ -2,15 +2,41 @@
   "name": "pi-shiko",
   "version": "0.1.0",
   "description": "Sashiko-style multi-stage patch review inside pi. Fresh-context analysis stages, independent verification, severity-calibrated reports.",
-  "keywords": ["pi-package", "pi", "code-review", "patch-review", "sashiko"],
-  "license": "MIT",
-  "type": "module",
-  "files": ["package.json", "README.md", "CHANGELOG.md", "extensions/", "skills/", "prompts/"],
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+  "keywords": [
+    "pi-package",
+    "pi",
+    "code-review",
+    "patch-review",
+    "sashiko"
+  ],
+  "homepage": "https://github.com/pastaq/pi-shiko#readme",
+  "bugs": {
+    "url": "https://github.com/pastaq/pi-shiko/issues"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pastaq/pi-shiko.git"
+  },
+  "license": "MIT",
+  "author": "Derek J. Clark",
+  "type": "module",
+  "files": [
+    "package.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "extensions/",
+    "skills/",
+    "prompts/"
+  ],
   "scripts": {
     "load": "node tools/loadcheck.mjs",
     "prepublishOnly": "npm run load"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
