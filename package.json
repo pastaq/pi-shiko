@@ -5,5 +5,12 @@
   "keywords": ["pi-package", "pi", "code-review", "patch-review", "sashiko"],
   "license": "MIT",
   "type": "module",
-  "files": ["package.json", "README.md", "extensions/", "skills/", "prompts/"]
+  "files": ["package.json", "README.md", "CHANGELOG.md", "extensions/", "skills/", "prompts/"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "scripts": {
+    "load": "node tools/loadcheck.mjs",
+    "prepublishOnly": "npm run load"
+  }
 }
