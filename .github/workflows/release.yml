@@ -14,11 +14,6 @@ name: release
 # tree. There is no automated privacy gate here, the AGENTS.md rules against
 # machine data and captured sessions are enforced by review before a push, so run
 # the privacy reading over the diff locally first.
-#
-# No npm secret is used. The credential is the runner's OpenID Connect id token,
-# which npm trades for a one-time publishing token. That needs the id-token
-# permission below, plus a trusted publisher configured on the package at
-# npmjs.com pointing at this repo and this workflow file.
 
 on:
   workflow_dispatch:
