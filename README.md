@@ -8,7 +8,9 @@ run entirely on pi models.
 
 ## What it does
 
-`shiko_review` (or `/shiko HEAD~3..HEAD`) runs Sashiko's local review protocol
+`/shiko HEAD~3..HEAD` (a prompt template) makes the model call the
+`shiko_review` tool, so the review appears in history as a streaming tool
+call and esc cancels it natively. It runs Sashiko's local review protocol
 against commits in the current repository:
 
 1. **Extract** commits from git without touching the working tree
@@ -41,9 +43,10 @@ against commits in the current repository:
 
 The generic profile is language-neutral. Rust gets extra review notes out of
 the box (`prompts/profiles/generic/languages/rust.md`, applied when the diff
-touches `.rs`). To extend to another language (python, js, cpp, typescript,
-gdscript already have slots in the extension's `LANGUAGE_OVERLAYS` map), drop
-an overlay markdown file with that name next to `rust.md`.
+touches `.rs`). Slots for python, javascript, typescript, cpp, and gdscript
+already exist in the extension's `LANGUAGE_OVERLAYS` map; drop an overlay
+file named after the map value (for example `javascript.md`, not `js.md`)
+next to `rust.md` and it is picked up automatically.
 
 ## Install
 
@@ -63,5 +66,7 @@ instead.
 ## License
 
 Code is MIT. Vendored prompt files keep their upstream MIT license, see
-`prompts/LICENSE.review-prompts` (Chris Mason / Sashiko authors); the extracted
-stage instructions come from Sashiko's Apache-2.0 licensed source.
+`prompts/LICENSE.review-prompts` (Chris Mason / Sashiko authors). The extracted
+stage instructions are derived from Sashiko's Apache-2.0 licensed source, so
+`prompts/LICENSE.stage-instructions.apache` ships the full license text with
+them.

@@ -1,0 +1,9 @@
+{
+  "name": "pi-shiko",
+  "version": "0.1.0",
+  "description": "Sashiko-style multi-stage patch review inside pi. Fresh-context analysis stages, independent verification, severity-calibrated reports.",
+  "keywords": ["pi-package", "pi", "code-review", "patch-review", "sashiko"],
+  "license": "MIT",
+  "type": "module",
+  "files": ["package.json", "README.md", "extensions/", "skills/", "prompts/"]
+}
