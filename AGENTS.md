@@ -68,8 +68,9 @@ cannot be unstored, only rewritten.
 - A contested item is never silently dropped. Failed, unparseable and repair-failed deep passes return the item
   with severity `Unverified` rather than nothing, and an unrecognized severity string falls to `Unverified`
   instead of vanishing from the report. The honest placeholder beats a clean-looking report.
-- Stage children keep their sessions, so no `--no-session` on stage runs, that is what makes native
-  thinking-block replay of a stage possible. Repair calls are the exception, they are throwaway.
+- Stage children keep their sessions but store them under `<runDir>/sessions` with `--session-dir`, so a
+  review never pollutes `pi -r` of the reviewed repo and thinking blocks stay replayable from the run directory.
+  Repair calls are the exception, they are throwaway.
 - `pi -p` hangs on an open piped stdin, so every spawn uses `stdio: ["ignore", "pipe", "pipe"]`.
 - A root commit diffs against the git empty tree sha `4b825dc642cb6eb9a060e54bf8d69288fbee4904`, there is no
   parent to fall back on.

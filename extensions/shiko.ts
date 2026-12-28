@@ -211,10 +211,11 @@ async function runPi(
 	model: string | undefined,
 	signal: AbortSignal | undefined,
 	onEvent: (e: Record<string, any>) => void,
+	sessionDir: string,
 ): Promise<string> {
-	// Stage sessions are kept (no --no-session) so each stage's thinking blocks land in its own
-	// session file under ~/.pi/agent/sessions/--<repo>--/ for native pi replay.
-	const args = ["-p", "--no-skills", "--no-prompt-templates", "--no-context-files", "--mode", "json", "--tools", "read,bash", "--append-system-prompt", sysFile];
+	// Stage sessions are kept for native thinking-block replay but stored under the run directory,
+	// so a review never pollutes pi -r of the repo it reviews.
+	const args = ["-p", "--session-dir", sessionDir, "--no-skills", "--no-prompt-templates", "--no-context-files", "--mode", "json", "--tools", "read,bash", "--append-system-prompt", sysFile];
 	if (model) args.push("--model", model);
 	args.push(userPrompt);
 	const timeoutMin = Number(process.env.SHIKO_STAGE_TIMEOUT_MIN || 45);
@@ -358,6 +359,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	};
 	guard();
 	mkdirSync(runDir, { recursive: true });
+	const sessionsDir = path.join(runDir, "sessions");
 	// Keep the working directory untracked without touching the index.
 	const exclude = path.join(sh(repo, ["rev-parse", "--absolute-git-dir"]), "info", "exclude");
 	if (existsSync(exclude) && !readFileSync(exclude, "utf8").includes(".shiko-review")) appendFileSync(exclude, ".shiko-review\n");
@@ -449,7 +451,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	const stageResults = await mapWithLimit(runs, parallel, async (run) => {
 		guard();
 		try {
-			const out = await runPi(repo, run.sysFile, `Read ${run.taskFile} and perform your review stage.`, model, signal, makeEvent(run.name));
+			const out = await runPi(repo, run.sysFile, `Read ${run.taskFile} and perform your review stage.`, model, signal, makeEvent(run.name), sessionsDir);
 			flushActivity(run.name);
 			writeFileSync(path.join(runDir, `OUT-${run.name}.txt`), out);
 			let json = extractJson(out) as { concerns?: Concern[]; dismissed_concerns?: Concern[] } | null;
@@ -515,7 +517,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 			"Consolidate, verify, and classify every input id now. Emit your final JSON per the output contract in your instructions.",
 		].join("\n"),
 	);
-	let verifyOut = await runPi(repo, verifySys, `Read ${verifyTask} and perform the verification stage.`, model, signal, makeEvent("verification"));
+	let verifyOut = await runPi(repo, verifySys, `Read ${verifyTask} and perform the verification stage.`, model, signal, makeEvent("verification"), sessionsDir);
 	flushActivity("verification");
 	writeFileSync(path.join(runDir, "OUT-verification.txt"), verifyOut);
 	let verifyJson = extractJson(verifyOut);
@@ -523,7 +525,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	if (!arraysOk(verifyJson)) {
 		// The verifier ran out of turns without emitting its verdict. One forced wrap-up retry.
 		report("shiko: verification produced no verdict JSON; retrying with a forced wrap-up...");
-		const retryOut = await runPi(repo, verifySys, `Read ${verifyTask}. A previous attempt already investigated these items and ran out of turns without emitting JSON. Investigate only what is essential, then emit your final verdict JSON now between the markers.`, model, signal, makeEvent("verification-retry"));
+		const retryOut = await runPi(repo, verifySys, `Read ${verifyTask}. A previous attempt already investigated these items and ran out of turns without emitting JSON. Investigate only what is essential, then emit your final verdict JSON now between the markers.`, model, signal, makeEvent("verification-retry"), sessionsDir);
 		flushActivity("verification-retry");
 		writeFileSync(path.join(runDir, "OUT-verification-retry.txt"), retryOut);
 		verifyJson = extractJson(retryOut) ?? verifyJson;
@@ -556,7 +558,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 			try {
 				const taskFile = path.join(runDir, `TASK-post-verification-${i + 1}.md`);
 				writeFileSync(taskFile, `# Contested candidate\n\nBaseline SHA: ${base}. Target SHA: ${target}.\n\n\`\`\`json\n${JSON.stringify(item, null, 2)}\n\`\`\`\n\nVerify this single candidate now per your instructions and emit the final JSON.`);
-				const out = await runPi(repo, pvSys, `Read ${taskFile} and verify this finding.`, model, signal, makeEvent(`deep-verify-${i + 1}`));
+				const out = await runPi(repo, pvSys, `Read ${taskFile} and verify this finding.`, model, signal, makeEvent(`deep-verify-${i + 1}`), sessionsDir);
 				flushActivity(`deep-verify-${i + 1}`);
 				writeFileSync(path.join(runDir, `OUT-post-verification-${i + 1}.txt`), out);
 				type PvResult = { findings?: Record<string, unknown>[]; dismissed_concerns?: Record<string, unknown>[] };
