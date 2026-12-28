@@ -352,7 +352,7 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	const repo = params.cwd || ctx.cwd;
 	sh(repo, ["rev-parse", "--git-dir"]); // fails fast outside a repository
 	const { base, target } = resolveRange(repo, params.range || "HEAD");
-	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 23);
 	const runDir = path.join(repo, ".shiko-review", stamp);
 	const guard = () => {
 		if (signal?.aborted) throw new Error(`review cancelled; partial output in ${runDir}`);
@@ -361,8 +361,10 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	mkdirSync(runDir, { recursive: true });
 	const sessionsDir = path.join(runDir, "sessions");
 	// Keep the working directory untracked without touching the index.
+	// Linked worktrees have no info directory yet, so create it instead of skipping the rule.
 	const exclude = path.join(sh(repo, ["rev-parse", "--absolute-git-dir"]), "info", "exclude");
-	if (existsSync(exclude) && !readFileSync(exclude, "utf8").includes(".shiko-review")) appendFileSync(exclude, ".shiko-review\n");
+	mkdirSync(path.dirname(exclude), { recursive: true });
+	if (!existsSync(exclude) || !readFileSync(exclude, "utf8").includes(".shiko-review")) appendFileSync(exclude, ".shiko-review\n");
 
 	const messages = base === EMPTY_TREE
 		? sh(repo, ["show", "-s", "--format=commit %H%n%an <%ae>%n%cd%n%n%B%n", "--date=short", target])
