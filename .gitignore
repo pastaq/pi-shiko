@@ -1,2 +1,3 @@
-.shiko-review/
 node_modules/
+.*
+!.github/
