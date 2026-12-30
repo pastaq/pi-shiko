@@ -75,12 +75,19 @@ cannot be unstored, only rewritten.
 - History grows through real tool calls, not synthetic entries. Each analysis stage is its own `action=stage`
   call that the model issues in one turn so pi's native parallel tool execution gives every stage a streaming,
   click-expandable block.
-- Stage calls issued in one turn run side by side, bounded by the global child budget inside `runPi`.
-- A stage block's collapsed line is status only, never a cut-off thinking stream. Children keep their full
-  running log in `details` so an expanded block shows all of it.
+- Stages join one shared queue and the pump keeps each worker at exactly one task. Each stage pins one
+  idle box picked from `fleet_status` via the `model` param, never the session's own provider since
+  slice-of-pi rejects own-box fleet children, and a box holding a live stage is never pinned twice. A
+  finished box is handed to the next queued stage, one local child runs at a time on the own server,
+  and a dead worker's stage rejoins the queue for another box instead of falling off.
+- A stage block's collapsed line is status only, never a cut-off thinking stream. Local children keep their full
+  running log in `details` so an expanded block shows all of it; a fleet stage shows no stream text at all in
+  the block since the subagents pane already holds its history.
 - Children survive context-mode's 4 KB result cut. Every child prompt carries the stub-recovery line so
   a child that reads a large SYS or TASK file follows the `Cut,` stub's own ctx_search call to get the
-  full text. Without this a child sees only the stub and emits a hollow `<<<SHIKO_JSON SHIKO_JSON>>>` envelope. Stages share no memory across those calls, so verify rebuilds the concern lists by
+  full text, and `uncutText` pages a nested fleet answer back from its stored source when the parent's
+  own hook cut it, since ctx_search readback is exempt from the cut. Without this a child sees only the
+  stub and emits a hollow `<<<SHIKO_JSON SHIKO_JSON>>>` envelope. Stages share no memory across those calls, so verify rebuilds the concern lists by
   scanning `OUT-<stage>.txt` in the run dir, and a stage refuses to run twice because its OUT file already exists.
 - Stage children name their parent session through `PI_SUBAGENT_PARENT_SESSION` at spawn, the pi-permission-system
   out-of-process subagent contract, so a blocked command prompts the human in the parent's UI instead of failing

@@ -26,6 +26,15 @@ Sashiko's local review protocol against commits in the current repository:
    single turn): each stage is a fresh headless pi run with read and bash
    only: goal, implementation, execution_flow, resources,
    concurrency/locking, security, performance, hardware (kernel profile).
+   When the [slice-of-pi](https://github.com/pastaq/slice-of-pi) plugin is
+   loaded, stages are dispatched through its `fleet_subagent` tool. Each stage pins one idle box read from
+   `fleet_status`, a box that already holds a live stage is never pinned
+   twice, and a finished box takes the next queued stage. At most one local
+   child runs at a time so a single-slot llama.cpp server never thrashes,
+   and a stage whose worker dies rejoins the queue for another box. Without
+   the plugin every stage falls back to a local `pi -p` child. Stage runs are
+   compatible with the [context-mode](https://github.com/mksglu/context-mode)
+   plugin.
    Each call streams its own live feed, emits `concerns` /
    `dismissed_concerns` JSON with cited code into `OUT-<stage>.txt`, and
    returns a compact concern table to the model.
@@ -51,7 +60,8 @@ Sashiko's local review protocol against commits in the current repository:
 | `cheap` | fold all analysis stages into a single pass (`--cheap` equivalent) |
 | `stages` | run a subset of analysis stages |
 | `model` | model pattern for stage subprocesses |
-| `SHIKO_PARALLEL` | how many deep-verify passes run at once inside `verify` (default 3). Stage calls fan out through pi's own parallel tool execution. |
+| `SHIKO_PARALLEL` | how many deep-verify passes run at once inside `verify` (default 3). Stage calls fan out through pi's own parallel tool execution and the fleet queue. |
+| `SHIKO_LOCAL_STAGES` | set to skip fleet dispatch and run every stage as a local child, one at a time. |
 | `SHIKO_MAX_CHILDREN` | global cap on live child processes across all runs (default 8) |
 | `SHIKO_STAGE_TIMEOUT_MIN` | wall clock per stage child in minutes (default 45) |
 | `SHIKO_NE_CHILDREN` | set it and stage children load zero extensions (unattended runs, see below) |

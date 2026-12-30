@@ -453,8 +453,9 @@ function makeTracker(onUpdate: UpdateFn | undefined, runDir: string) {
 		setTimeout(() => {
 			repaintQueued = false;
 			flushActivity();
-			// collapsed line is status only, no cut-off thinking stream at the top; the full
-			// running log lives in details so an expanded block shows all of it
+			// collapsed line is status only, no cut-off thinking stream at the top; the full running log
+			// for a local child lives in details so an expanded block shows all of it, while a fleet
+			// stage keeps no text here at all since the subagents pane holds its full history
 			const feed = [...activity].map(([name, a]) => `[${name}] ${a.state}${a.lastTool ? `\n  $ ${a.lastTool}` : ""}`).join("\n");
 			const tasks = [...activity].map(([name, a]) => ({ name, text: a.runningLog }));
 			onUpdate({ content: [{ type: "text", text: `${phase}\n${feed}` }], details: { phase, tasks } });
@@ -492,7 +493,22 @@ function makeTracker(onUpdate: UpdateFn | undefined, runDir: string) {
 			paint();
 		}
 	};
-	return { report, makeEvent, flushActivity };
+	const makeFleetFeed = (name: string) => (update: { content?: { type: string; text?: string }[]; details?: Record<string, any> }) => {
+		let a = activity.get(name);
+		if (!a) {
+			a = { state: "starting", lastTool: "", log: "", runningLog: "" };
+			activity.set(name, a);
+		}
+		const partial = (update as { result?: typeof update })?.result ?? update;
+		const d = partial?.details;
+		if (d?.running === true) a.state = "fleet running";
+		else if (d && d.running === false) a.state = "fleet wrapping up";
+		// the first push names the leased box, and that is all this block ever shows for a fleet stage
+		const head = (partial?.content || []).map((c) => c.text || "").join("\n").split("\n")[0] ?? "";
+		if (head.startsWith("subagent on")) a.state = head.replace(" running\u2026", "");
+		paint();
+	};
+	return { report, makeEvent, makeFleetFeed, flushActivity };
 }
 
 function prepareRunDir(params: ReviewParams, ctx: ExtensionContext, signal?: AbortSignal): { repo: string; base: string; target: string; runDir: string; sessionsDir: string; guard: () => void } {
@@ -549,14 +565,254 @@ async function phaseAnalyze(params: ReviewParams, ctx: ExtensionContext, _onUpda
 	return { content: [{ type: "text", text: lines.join("\n") }], details: { phase: "analyze", tasks: [] } };
 }
 
+const FLEET_TOOL = "fleet_subagent";
+
+// The stage dispatch queue shared by every action=stage call in this process. Each queued stage is one
+// task and the pump keeps every worker saturated with exactly one task. A running stage pins one
+// fleet box, no second stage may pin a box that already holds a live stage, and at most one local
+// child runs at a time because a llama.cpp slot serves one request and two children on one slot
+// thrash each other's context. When a worker finishes its box is handed to the next queued stage
+// right away, and a worker that dies mid-task puts its stage back in the queue so another box takes
+// it. The pick reads slice-of-pi's fleet_status and pins via model, so leases, health and claim
+// rules stay slice-of-pi's job and this stays only the hand-out policy.
+interface StageTask {
+	name: string;
+	repo: string;
+	model?: string;
+	sysFile: string;
+	taskFile: string;
+	sessionsDir: string;
+	parentSession: string;
+	ctx: ExtensionToolContext;
+	tracker: ReturnType<typeof makeTracker>;
+	signal?: AbortSignal;
+	fleetTries: number;
+	forceLocal: boolean;
+	dispatching: boolean;
+	done: boolean;
+	settle: (r: { out: string; via: string } | null, err?: Error) => void;
+}
+
+const stageQueue: StageTask[] = [];
+let localBusy = false;
+let fleetDisabled = false;
+
+// The box each running stage pinned, recorded synchronously at pick time, so two concurrent
+// dispatches can never lease the same endpoint even before slice-of-pi's busy polling catches up.
+const busyFleetBoxes = new Map<StageTask, string>();
+let pumpTimer: ReturnType<typeof setInterval> | null = null;
+
+function pumpStages() {
+	for (const t of [...stageQueue]) {
+		if (!t.dispatching && !t.done) {
+			t.dispatching = true;
+			void dispatchStage(t);
+		}
+	}
+	if (!pumpTimer && stageQueue.length > 0) pumpTimer = setInterval(pumpStages, 5000);
+	if (pumpTimer && stageQueue.length === 0) {
+		clearInterval(pumpTimer);
+		pumpTimer = null;
+	}
+}
+
+function runQueuedStage(
+	ctx: ExtensionToolContext,
+	repo: string,
+	model: string | undefined,
+	stageName: string,
+	sysFile: string,
+	taskFile: string,
+	sessionsDir: string,
+	tracker: ReturnType<typeof makeTracker>,
+	signal?: AbortSignal,
+): Promise<{ out: string; via: string }> {
+	return new Promise((resolve, reject) => {
+		const t: StageTask = {
+			name: stageName,
+			repo,
+			model,
+			sysFile,
+			taskFile,
+			sessionsDir,
+			parentSession: ctx.sessionManager.getSessionId(),
+			ctx,
+			tracker,
+			signal,
+			fleetTries: 0,
+			forceLocal: !!process.env.SHIKO_LOCAL_STAGES || fleetDisabled || !ctx.tools.some((x) => x.name === FLEET_TOOL),
+			dispatching: false,
+			done: false,
+			settle: (r, err) => {
+				if (t.done) return;
+				t.done = true;
+				busyFleetBoxes.delete(t);
+				const i = stageQueue.indexOf(t);
+				if (i >= 0) stageQueue.splice(i, 1);
+				if (err) reject(err);
+				else resolve(r as { out: string; via: string });
+				pumpStages();
+			},
+		};
+		stageQueue.push(t);
+		signal?.addEventListener("abort", () => t.settle(null, new Error("stage cancelled")), { once: true });
+		tracker.report(`shiko stage ${stageName}: queued for a worker...`);
+		pumpStages();
+	});
+}
+
+type FleetOutcome = { status: "ran"; out: string } | { status: "busy" } | { status: "wait" } | { status: "dead" } | { status: "off" };
+
+// slice-of-pi's fleet_status prints one state line per box, pick the first idle leasable box that
+// no live stage already pins. fleet_status stays the only health truth, this only reads it.
+async function pickFleetBox(ctx: ExtensionToolContext): Promise<string | null> {
+	const raw = await ctx.executeTool("fleet_status", {});
+	const res = (raw as { result?: typeof raw })?.result ?? raw;
+	const text = (res.content ?? [])
+		.filter((c: { type: string }) => c.type === "text")
+		.map((c: { text?: string }) => c.text ?? "")
+		.join("\n");
+	const held = new Set(busyFleetBoxes.values());
+	// slice-of-pi refuses a fleet child on the session's own box, so never pin it, even when it
+	// briefly looks idle between turns; the own server still takes stages through the local path
+	const ownBox = /\(model ([^/\s]+)/.exec(text)?.[1];
+	for (const line of text.split("\n")) {
+		const m = /^(\S+): idle /.exec(line);
+		if (!m || line.includes("not leasable") || m[1] === ownBox || held.has(m[1])) continue;
+		return m[1];
+	}
+	return null;
+}
+
+// These heads mean no worker was taken rather than a worker that failed, so the stage may still
+// run locally. Anything else non-success counts as a dead worker and rejoins the queue.
+const FLEET_BUSY_HEADS = ["no fleet slot is idle", "no idle/unclaimed candidate", "waiting for a child on this session's own box", "delegation is off"];
+
 // context-mode on any box replaces a tool result over 4 KB with a Cut stub carrying a ctx_search
 // call, so every child prompt teaches the child to read its own large files back instead of
 // giving up on the stub and emitting a hollow envelope
 const STUB_RECOVER = 'If a tool result is replaced by a line starting with "Cut," follow the ctx_search call that line gives you and use the full text it returns before continuing.';
 
+// the parent session is a box too, so a nested fleet answer over 4 KB can come back as a Cut stub
+// here; ctx_search readback is exempt from that cut, so page the stub's stored source back in full
+async function uncutText(ctx: ExtensionToolContext, text: string): Promise<string> {
+	// the cut keeps head and tail and buries the stub in the middle, so search anywhere; the stub's
+	// handle stores the whole original result, and that recovered text replaces the mutilated one
+	const m = /Cut, [\d,]+ B\. Call (\S*ctx_search)\(\{.*?source:"([^"]+)"/s.exec(text);
+	if (!m || !ctx.tools.some((x) => x.name === m[1])) return text;
+	let full = "";
+	let offset = 0;
+	for (let i = 0; i < 40; i++) {
+		const raw = await ctx.executeTool(m[1], { queries: [""], source: m[2], offset });
+		const res = (raw as { result?: typeof raw })?.result ?? raw;
+		const page = (res.content ?? [])
+			.filter((c: { type: string }) => c.type === "text")
+			.map((c: { text?: string }) => c.text ?? "")
+			.join("\n");
+		// strip the read header and any More pointer, the More offset is the authoritative next read
+		const more = /More: \S*ctx_search\(\{.*?offset:(\d+)/.exec(page);
+		const span = /bytes (\d+)-(\d+) of (\d+)/.exec(page);
+		full += page.replace(/^Source [^\n]*:\n?/, "").replace(/\n?More: \S*ctx_search\([^\n]*\)/g, "");
+		if (!more && (!span || Number(span[2]) >= Number(span[3]))) break;
+		offset = more ? Number(more[1]) : Number(span?.[2] ?? 0);
+	}
+	return full.length > text.length ? full : text;
+}
+
+async function tryFleetStage(t: StageTask): Promise<FleetOutcome> {
+	const box = await pickFleetBox(t.ctx);
+	if (!box) return { status: "busy" };
+	// two dispatchers can read the same idle box before either claims it, so the claim is checked
+	// atomically here with no await between the check and the set; the loser waits for the next
+	// pump, where the just-claimed box is excluded and the next free one is picked instead
+	if ([...busyFleetBoxes.values()].includes(box)) return { status: "wait" };
+	busyFleetBoxes.set(t, box);
+	t.tracker.report(`shiko stage ${t.name}: pinned on ${box}...`);
+	const task = [
+		`You are the ${t.name} analysis stage of a Sashiko multi-stage patch review.`,
+		`Read ${t.sysFile} in full first and treat it as your system prompt and output contract.`,
+		`Then read ${t.taskFile} in full and perform exactly that review.`,
+		`Work read-only inside ${t.repo}. No file writes, no git state changes, no builds.`,
+		"End your reply with the JSON object between the <<<SHIKO_JSON and SHIKO_JSON>>> markers and write nothing after it.",
+		STUB_RECOVER,
+	].join(" ");
+	const waitSeconds = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45) * 60;
+	const raw = await t.ctx.executeTool(FLEET_TOOL, { task, wait: true, wait_seconds: waitSeconds, cwd: t.repo, model: box }, { onUpdate: t.tracker.makeFleetFeed(t.name), signal: t.signal });
+	// executeTool answers with a wrapper, the actual tool result sits under a result field
+	const res = (raw as { result?: typeof raw })?.result ?? raw;
+	const text = await uncutText(t.ctx, (res.content ?? [])
+		.filter((c: { type: string }) => c.type === "text")
+		.map((c: { text?: string }) => c.text ?? "")
+		.join("\n"));
+	if (!res.isError && (res.details as { stillRunning?: boolean } | undefined)?.stillRunning !== true && text.includes("<<<SHIKO_JSON")) return { status: "ran", out: text };
+	if (text.includes("delegation is off")) return { status: "off" };
+	if (res.isError && FLEET_BUSY_HEADS.some((h) => text.includes(h))) return { status: "busy" };
+	return { status: "dead" };
+}
+
+async function dispatchStage(t: StageTask) {
+	if (t.done || t.signal?.aborted) {
+		t.settle(null, new Error("stage cancelled"));
+		return;
+	}
+	if (!t.forceLocal) {
+		let res: FleetOutcome;
+		try {
+			res = await tryFleetStage(t);
+		} catch (e) {
+			if (t.signal?.aborted) {
+				busyFleetBoxes.delete(t);
+				t.settle(null, new Error("stage cancelled"));
+				return;
+			}
+			res = { status: "dead" };
+		}
+		if (res.status === "ran") {
+			// the box only returns to the pool when settle clears it, so the next stage gets it
+			t.settle({ out: res.out, via: `fleet box ${busyFleetBoxes.get(t) ?? "?"}` });
+			return;
+		}
+		busyFleetBoxes.delete(t);
+		if (res.status === "off") fleetDisabled = true;
+		if (res.status === "wait") {
+			t.dispatching = false;
+			pumpStages();
+			return;
+		}
+		if (res.status === "dead") {
+			t.fleetTries += 1;
+			if (t.fleetTries >= 2) {
+				t.forceLocal = true;
+				t.tracker.report(`shiko stage ${t.name}: two workers died on it, the local endpoint takes it instead`);
+			} else {
+				t.tracker.report(`shiko stage ${t.name}: its worker died, the stage rejoins the queue for another box`);
+			}
+			t.dispatching = false;
+			pumpStages();
+			return;
+		}
+		// busy means no endpoint was free, so try the one local worker next
+	}
+	if (localBusy) {
+		t.dispatching = false;
+		return;
+	}
+	localBusy = true;
+	t.tracker.report(`shiko stage ${t.name}: running on the local endpoint...`);
+	try {
+		const out = await runPi(t.repo, t.sysFile, `Read ${t.taskFile} and perform your review stage. ${STUB_RECOVER}`, t.model, t.signal, t.tracker.makeEvent(t.name), t.sessionsDir, t.parentSession);
+		t.settle({ out, via: "local child" });
+	} catch (e) {
+		t.settle(null, e as Error);
+	} finally {
+		localBusy = false;
+		pumpStages();
+	}
+}
 
 // One analysis stage as its own tool call, so each stage streams and expands independently of the others.
-// The calls pi issues in one turn run side by side, bounded by the global child budget inside runPi.
+// Every call joins the shared queue, and the pump spreads the stages across fleet endpoints as they free
+// up while the local endpoint runs at most one at a time, which keeps standalone installs working too.
 async function phaseStage(runDir: string, stageName: string, ctx: ExtensionToolContext, onUpdate?: UpdateFn, signal?: AbortSignal): Promise<PhaseResult> {
 	const st = readRun(runDir);
 	if (!st.stageNames.includes(stageName)) throw new Error(`stage ${stageName} is not in this run. Stages: ${st.stageNames.join(", ")}.`);
@@ -566,11 +822,12 @@ async function phaseStage(runDir: string, stageName: string, ctx: ExtensionToolC
 	if (existsSync(path.join(runDir, `OUT-${stageName}.txt`))) throw new Error(`stage ${stageName} already ran in this run, its output is in OUT-${stageName}.txt.`);
 	const sessionsDir = path.join(runDir, "sessions");
 	const tracker = makeTracker(onUpdate, runDir);
-	tracker.report(`shiko stage ${stageName}: running on the local endpoint...`);
-	const via = "local child";
 	let out: string;
+	let via: string;
 	try {
-		out = await runPi(st.repo, sysFile, `Read ${taskFile} and perform your review stage. ${STUB_RECOVER}`, st.model, signal, tracker.makeEvent(stageName), sessionsDir, ctx.sessionManager.getSessionId());
+		const r = await runQueuedStage(ctx, st.repo, st.model, stageName, sysFile, taskFile, sessionsDir, tracker, signal);
+		out = r.out;
+		via = r.via;
 	} catch (e) {
 		tracker.flushActivity(stageName);
 		writeFileSync(path.join(runDir, `OUT-${stageName}.txt`), `stage run failed: ${(e as Error).message}`);

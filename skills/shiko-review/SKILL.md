@@ -48,8 +48,11 @@ also call the tool directly:
 - `run`: the run directory returned by analyze, required by every later call.
 
 The review takes minutes in full mode (the stage calls fan out through pi's
-parallel tool execution, then one verification pass plus deep passes inside
-verify). While a stage runs, its block repaints a live feed of that stage's
+parallel tool execution and a shared worker queue, then one verification
+pass plus deep passes inside verify). When slice-of-pi is loaded the queue
+rides its `fleet_subagent` tool, one stage per leased endpoint with the next
+queued stage handed to each box as it frees up, one local child at a time,
+and a dead worker's stage rejoins the queue for another box. While a stage runs, its block repaints a live feed of that stage's
 current thinking tail and git command. When the call finishes, the block
 freezes with the stage's full thinking and tool trace in its expanded view.
 Everything is also persisted to `.shiko-review/<stamp>/`, git-excluded,
