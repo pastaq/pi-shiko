@@ -9,11 +9,11 @@ User request: $ARGUMENTS
 
 Parse the request above into tool arguments:
 
-- range: the first bare token (a commit or `A..B`); default `HEAD`
+- range: the first token that is not an option (a commit or `A..B`); default `HEAD`. A flag is never a range, in any spelling or position.
 - `--cheap` → `cheap: true`
-- `--profile <name>` → `profile`
-- `--stages <a,b>` → `stages`
-- `--model <m>` → `model`
+- `--profile <name>` or `--profile=<name>` → `profile`
+- `--stages <a,b>` or `--stages=<a,b>` → `stages`
+- `--model <m>` or `--model=<m>` → `model`
 - leave `cwd` unset so the review runs against the current repository
 
 Call shiko_review exactly once with those arguments and let it stream to completion.
