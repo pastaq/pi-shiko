@@ -72,6 +72,20 @@ cannot be unstored, only rewritten.
   review never pollutes `pi -r` of the reviewed repo and thinking blocks stay replayable from the run directory.
   Repair calls are the exception, they are throwaway.
 - `pi -p` hangs on an open piped stdin, so every spawn uses `stdio: ["ignore", "pipe", "pipe"]`.
+- History grows through real tool calls, not synthetic entries. Each analysis stage is its own `action=stage`
+  call that the model issues in one turn so pi's native parallel tool execution gives every stage a streaming,
+  click-expandable block.
+- Stage calls issued in one turn run side by side, bounded by the global child budget inside `runPi`.
+- A stage block's collapsed line is status only, never a cut-off thinking stream. Children keep their full
+  running log in `details` so an expanded block shows all of it.
+- Children survive context-mode's 4 KB result cut. Every child prompt carries the stub-recovery line so
+  a child that reads a large SYS or TASK file follows the `Cut,` stub's own ctx_search call to get the
+  full text. Without this a child sees only the stub and emits a hollow `<<<SHIKO_JSON SHIKO_JSON>>>` envelope. Stages share no memory across those calls, so verify rebuilds the concern lists by
+  scanning `OUT-<stage>.txt` in the run dir, and a stage refuses to run twice because its OUT file already exists.
+- Stage children name their parent session through `PI_SUBAGENT_PARENT_SESSION` at spawn, the pi-permission-system
+  out-of-process subagent contract, so a blocked command prompts the human in the parent's UI instead of failing
+  closed. An unattended run has nobody to answer, so it sets `SHIKO_NE_CHILDREN=1` and the children load no
+  extensions and never ask.
 - A root commit diffs against the git empty tree sha `4b825dc642cb6eb9a060e54bf8d69288fbee4904`, there is no
   parent to fall back on.
 - `/shiko` stays a prompt template, not an extension command. A template expands into a normal turn so the
@@ -101,11 +115,21 @@ cannot be unstored, only rewritten.
 - Loading through pi's extension loader and checking `errors` is empty proves the change parses:
   `loadExtensions([path], cwd, undefined, createExtensionRuntime())` from
   `~/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/dist/core/extensions/loader.js`.
-- A cheap single-stage review through `pi -p` proves the pipeline end to end:
-  `timeout 900 pi -p "Call the shiko_review tool with range=HEAD cheap=true stages=goal"` against this repo,
-  then read the report under `.shiko-review/`. Kill the run's children after, and never let the wrapper commit.
-- Config is environment only, no config file. `SHIKO_PARALLEL` is stage concurrency, `SHIKO_MAX_CHILDREN` is the
-  global child budget, `SHIKO_STAGE_TIMEOUT_MIN` is the per-stage wall clock in minutes.
+- A cheap review through `pi -p` proves the pipeline end to end, which means all four steps:
+  `timeout 1500 pi -p "Call shiko_review action=analyze with range=HEAD stages=goal,security, then in ONE turn
+  call action=stage twice in parallel with the returned run, stage=goal and stage=security, then action=verify
+  with that run, then action=report with that run"` against this repo, then check the run dir holds
+  `OUT-goal.txt`, `OUT-security.txt`, `VERIFIED.json` and `SHIKO-REVIEW.md`, and that the two stage children
+  really overlapped in time. On a host whose permission
+  extension gates the tool in print mode, add `-ne -e extensions/shiko.ts` to load only shiko, and set
+  `SHIKO_NE_CHILDREN=1` so the stage children skip extensions too, since a print-mode parent cannot answer
+  their forwarded permission asks. Kill
+  the run's children after, and never let the wrapper commit.
+- Config is environment only, no config file. `SHIKO_PARALLEL` is the deep-verify pass fan-out inside `verify`,
+  since stage calls themselves spread through pi's parallel tool execution. `SHIKO_MAX_CHILDREN` is the
+  global child budget, default 8 so parallel stages plus repairs fit, `SHIKO_STAGE_TIMEOUT_MIN` is the per-stage
+  wall clock in minutes, `SHIKO_NE_CHILDREN` makes children load zero extensions instead of forwarding
+  permission asks to the parent session.
 - The dev install is two symlinks, `~/.pi/agent/extensions/shiko.ts` and `~/.pi/agent/prompts/shiko.md`, and
   `/reload` picks up changes to either. A `pi install` of the package is the published path.
 

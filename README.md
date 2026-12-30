@@ -8,38 +8,60 @@ run entirely on pi models.
 
 ## What it does
 
-`/shiko HEAD~3..HEAD` (a prompt template) makes the model call the
-`shiko_review` tool, so the review appears in history as a streaming tool
-call and esc cancels it natively. It runs Sashiko's local review protocol
-against commits in the current repository:
+`/shiko HEAD~3..HEAD` (a prompt template) makes the model run the review as
+`shiko_review` tool calls: one `analyze` prep, then one `stage` call per
+analysis stage issued in a single turn so pi executes them in parallel, then
+`verify`, then `report`. Every stage and phase is its own native tool block,
+streaming live, click-to-expand for that stage's full thinking and tool
+trace, ctrl+o expands all of them at once. The transcript grows, it never
+overwrites, so the whole review stays auditable by scrolling back. Esc
+cancels the call that is running. It runs
+Sashiko's local review protocol against commits in the current repository:
 
 1. **Extract** commits from git without touching the working tree
    (baseline = parent of the first commit).
-2. **Parallel analysis stages**, each a fresh headless `pi -p` subprocess with
-   read and bash only: goal, implementation, execution_flow, resources,
+2. **Analyze prep** (`action=analyze`): extracts the patch and writes every
+   stage's prompt files into the run directory. Returns the stage list.
+3. **Stage calls** (`action=stage`, one per stage, issued together in a
+   single turn): each stage is a fresh headless pi run with read and bash
+   only: goal, implementation, execution_flow, resources,
    concurrency/locking, security, performance, hardware (kernel profile).
-   Every stage emits `concerns` / `dismissed_concerns` JSON with cited code.
-3. **Verification stage**: a separate fresh run deduplicates concerns and
-   classifies each into proven `findings`, code-disproven dismissals, or
-   contested inconclusive items. A dismissal must hold across *all* callers;
-   one happy-path caller never disproves a race or a missing cleanup.
-4. **Post-verification**: one dedicated deep pass per contested item.
-5. **Report**: severity-calibrated markdown, findings introduced by the patch
-   separated from pre-existing bugs, written to
+   Each call streams its own live feed, emits `concerns` /
+   `dismissed_concerns` JSON with cited code into `OUT-<stage>.txt`, and
+   returns a compact concern table to the model.
+4. **Verify phase** (`action=verify`): a separate fresh run reads the stage
+   outputs from the run directory, deduplicates concerns, and classifies each into
+   proven `findings`, code-disproven dismissals, or contested inconclusive
+   items, followed by one dedicated deep pass per contested item. A dismissal
+   must hold across *all* callers; one happy-path caller never disproves a
+   race or a missing cleanup.
+5. **Report phase** (`action=report`): severity-calibrated markdown, findings
+   introduced by the patch separated from pre-existing bugs, written to
    `.shiko-review/<stamp>/SHIKO-REVIEW.md` in the repo (git-excluded).
 
 ## Options
 
 | Option | Effect |
 |---|---|
+| `action` | pipeline phase: `analyze` (default), `stage`, `verify`, `report`. Run them in that order. |
+| `run` | run directory returned by `analyze`, required for `stage`, `verify` and `report` |
+| `stage` | stage name to run, from the analyze stage list (`action=stage` only) |
 | `range` | commit or range, default `HEAD` |
 | `profile` | `generic` (default) or `linux` |
 | `cheap` | fold all analysis stages into a single pass (`--cheap` equivalent) |
 | `stages` | run a subset of analysis stages |
 | `model` | model pattern for stage subprocesses |
-| `SHIKO_PARALLEL` | how many stages run at once (default 3) |
-| `SHIKO_MAX_CHILDREN` | global cap on live child processes across all runs (default 3) |
+| `SHIKO_PARALLEL` | how many deep-verify passes run at once inside `verify` (default 3). Stage calls fan out through pi's own parallel tool execution. |
+| `SHIKO_MAX_CHILDREN` | global cap on live child processes across all runs (default 8) |
 | `SHIKO_STAGE_TIMEOUT_MIN` | wall clock per stage child in minutes (default 45) |
+| `SHIKO_NE_CHILDREN` | set it and stage children load zero extensions (unattended runs, see below) |
+
+Stage children inherit the session's extensions. When a permission system is
+installed, each child names its parent session through
+`PI_SUBAGENT_PARENT_SESSION` at spawn, so a blocked command forwards its
+permission ask to this session and your UI answers it. An unattended run has
+nobody to answer, so set `SHIKO_NE_CHILDREN=1` there and the children skip
+extensions and never ask.
 
 ## Languages
 

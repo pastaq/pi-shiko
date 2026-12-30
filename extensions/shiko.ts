@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -173,9 +174,9 @@ function prepareStage(
 
 interface StageActivity {
 	state: string;
-	thinking: string;
 	lastTool: string;
 	log: string;
+	runningLog: string;
 }
 
 // Global subprocess budget so concurrent reviews cannot oversubscribe the model or the box.
@@ -185,7 +186,8 @@ const num = (v: string | undefined, d: number) => {
 	const n = Number(v);
 	return Number.isFinite(n) && n > 0 ? n : d;
 };
-const MAX_CHILDREN = num(process.env.SHIKO_MAX_CHILDREN, 3);
+// Seven or eight stage tool calls run at once under pi's parallel tool execution, so the budget fits a whole analyze round.
+const MAX_CHILDREN = num(process.env.SHIKO_MAX_CHILDREN, 8);
 let childWaiters: (() => void)[] = [];
 
 function killAllChildren() {
@@ -217,17 +219,22 @@ async function runPi(
 	signal: AbortSignal | undefined,
 	onEvent: (e: Record<string, any>) => void,
 	sessionDir: string,
+	parentSession: string,
 ): Promise<string> {
 	// Stage sessions are kept for native thinking-block replay but stored under the run directory,
 	// so a review never pollutes pi -r of the repo it reviews.
 	const args = ["-p", "--session-dir", sessionDir, "--no-skills", "--no-prompt-templates", "--no-context-files", "--mode", "json", "--tools", "read,bash", "--append-system-prompt", sysFile];
 	if (model) args.push("--model", model);
+	// Headless escape hatch, children load no extensions so a permission ask has no UI to stall an unattended run.
+	if (process.env.SHIKO_NE_CHILDREN) args.push("--no-extensions");
 	args.push(userPrompt);
 	const timeoutMin = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45);
 	await acquireChildSlot(signal);
 	return new Promise((resolve, reject) => {
 		// stdin ignored: pi -p waits for EOF on an open piped stdin and would hang.
-		const child = spawn("pi", args, { cwd: repo, stdio: ["ignore", "pipe", "pipe"] });
+		// PI_SUBAGENT_PARENT_SESSION is the whole subagent contract, the child forwards permission asks to the parent session's UI.
+		const env = parentSession ? { ...process.env, PI_SUBAGENT_PARENT_SESSION: parentSession } : process.env;
+		const child = spawn("pi", args, { cwd: repo, stdio: ["ignore", "pipe", "pipe"], env });
 		liveChildren.add(child);
 		let buffer = "";
 		let stderr = "";
@@ -269,7 +276,8 @@ async function runPi(
 			liveChildren.delete(child);
 			clearTimeout(timer);
 			childWaiters.shift()?.();
-			if (code !== 0) reject(new Error(`pi stage exited ${code}: ${stderr.slice(0, 400)}`));
+			if (signal?.aborted) reject(new Error("stage cancelled"));
+			else if (code !== 0) reject(new Error(`pi stage exited ${code}: ${stderr.slice(0, 400)}`));
 			else resolve(finalText);
 		});
 	});
@@ -353,7 +361,141 @@ async function mapWithLimit<T, R>(items: T[], limit: number, fn: (item: T, index
 	return out;
 }
 
-async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?: (u: { content: { type: "text"; text: string }[]; details: unknown }) => void, signal?: AbortSignal): Promise<string> {
+
+interface PhaseTask {
+	name: string;
+	text: string;
+}
+
+interface PhaseDetails {
+	phase: string;
+	tasks: PhaseTask[];
+	note?: string;
+}
+
+type UpdateFn = (u: { content: { type: "text"; text: string }[]; details: PhaseDetails }) => void;
+type PhaseResult = { content: { type: "text"; text: string }[]; details: PhaseDetails };
+
+interface RunState {
+	repo: string;
+	range: string;
+	base: string;
+	target: string;
+	profile: Profile;
+	cheap: boolean;
+	stageNames: string[];
+	model?: string;
+}
+
+const DETAIL_CAP = 20_000;
+const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + "\u2026" : s);
+
+function readRun(runDir: string): RunState {
+	const p = path.join(runDir, "run.json");
+	if (!existsSync(p)) throw new Error(`${runDir} has no run.json, pass the run directory returned by action=analyze.`);
+	return JSON.parse(readFileSync(p, "utf8"));
+}
+
+// Rebuild the concern lists from the per-stage OUT files, so parallel stage tool calls never write shared state.
+function stageConcerns(runDir: string, stageNames: string[]): { concerns: (Concern & { id: string; stage: string })[]; dismissed: (Concern & { id: string; stage: string })[]; failed: string[] } {
+	const concerns: (Concern & { id: string; stage: string })[] = [];
+	const dismissed: (Concern & { id: string; stage: string })[] = [];
+	const failed: string[] = [];
+	for (const name of stageNames) {
+		const p = path.join(runDir, `OUT-${name}.txt`);
+		if (!existsSync(p)) {
+			failed.push(name);
+			continue;
+		}
+		const json = extractJson(readFileSync(p, "utf8")) as { concerns?: Concern[]; dismissed_concerns?: Concern[] } | null;
+		if (!json) {
+			failed.push(name);
+			continue;
+		}
+		for (const c of json.concerns || []) concerns.push({ ...c, id: `C${concerns.length + 1}`, stage: name });
+		for (const d of json.dismissed_concerns || []) dismissed.push({ ...d, id: `D${dismissed.length + 1}`, stage: name });
+	}
+	return { concerns, dismissed, failed };
+}
+
+// Full auditable text for one stage or pass, tail-capped so one tool result cannot bloat the session.
+function taskText(runDir: string, name: string): PhaseTask {
+	const act = path.join(runDir, `ACTIVITY-${name}.log`);
+	const out = path.join(runDir, `OUT-${name}.txt`);
+	const parts: string[] = [];
+	if (existsSync(act)) parts.push(readFileSync(act, "utf8").trim());
+	if (existsSync(out)) parts.push(`--- final output ---\n${readFileSync(out, "utf8").trim()}`);
+	let text = parts.join("\n\n");
+	if (text.length > DETAIL_CAP) text = `[truncated to the last ${DETAIL_CAP} chars, full text in ${act} and ${out}]\n${text.slice(-DETAIL_CAP)}`;
+	return { name, text };
+}
+
+// Live progress feed for one phase, repainted into that phase's own tool block while it runs.
+function makeTracker(onUpdate: UpdateFn | undefined, runDir: string) {
+	const activity = new Map<string, StageActivity>();
+	let phase = "";
+	let repaintQueued = false;
+	const note = (a: StageActivity, s: string) => {
+		a.log += s;
+		a.runningLog += s;
+	};
+	const flushActivity = (name?: string) => {
+		for (const [n, a] of activity) {
+			if (name && n !== name) continue;
+			if (!a.log) continue;
+			appendFileSync(path.join(runDir, `ACTIVITY-${n}.log`), a.log);
+			a.log = "";
+		}
+	};
+	const paint = () => {
+		if (repaintQueued || !onUpdate) return;
+		repaintQueued = true;
+		setTimeout(() => {
+			repaintQueued = false;
+			flushActivity();
+			// collapsed line is status only, no cut-off thinking stream at the top; the full
+			// running log lives in details so an expanded block shows all of it
+			const feed = [...activity].map(([name, a]) => `[${name}] ${a.state}${a.lastTool ? `\n  $ ${a.lastTool}` : ""}`).join("\n");
+			const tasks = [...activity].map(([name, a]) => ({ name, text: a.runningLog }));
+			onUpdate({ content: [{ type: "text", text: `${phase}\n${feed}` }], details: { phase, tasks } });
+		}, 400);
+	};
+	const report = (msg: string) => {
+		phase = msg;
+		paint();
+	};
+	const makeEvent = (name: string) => (ev: Record<string, any>) => {
+		let a = activity.get(name);
+		if (!a) {
+			a = { state: "starting", lastTool: "", log: "", runningLog: "" };
+			activity.set(name, a);
+		}
+		const ame = ev.assistantMessageEvent;
+		if (ame?.type === "thinking_delta") {
+			a.state = "thinking";
+			note(a, ame.delta);
+			paint();
+		} else if (ame?.type === "text_delta") {
+			a.state = "writing verdict";
+			a.lastTool = "";
+			note(a, ame.delta);
+			paint();
+		} else if (ev.type === "tool_execution_start") {
+			a.state = "running tool";
+			a.lastTool = briefArgs(ev.toolName, ev.args);
+			note(a, `\n[tool] ${a.lastTool}\n`);
+			paint();
+		} else if (ev.type === "tool_execution_end") {
+			a.state = "thinking";
+			a.lastTool = "";
+			flushActivity(name);
+			paint();
+		}
+	};
+	return { report, makeEvent, flushActivity };
+}
+
+function prepareRunDir(params: ReviewParams, ctx: ExtensionContext, signal?: AbortSignal): { repo: string; base: string; target: string; runDir: string; sessionsDir: string; guard: () => void } {
 	const repo = params.cwd || ctx.cwd;
 	sh(repo, ["rev-parse", "--git-dir"]); // fails fast outside a repository
 	const { base, target } = resolveRange(repo, params.range || "HEAD");
@@ -370,143 +512,115 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	const exclude = path.join(sh(repo, ["rev-parse", "--absolute-git-dir"]), "info", "exclude");
 	mkdirSync(path.dirname(exclude), { recursive: true });
 	if (!existsSync(exclude) || !readFileSync(exclude, "utf8").includes(".shiko-review")) appendFileSync(exclude, ".shiko-review\n");
+	return { repo, base, target, runDir, sessionsDir, guard };
+}
 
+// Phase 1: extract the patch and prepare every stage's prompt files. Each stage then runs as its own tool call,
+// so pi's parallel tool execution gives every stage a real streaming, click-expandable block in history.
+async function phaseAnalyze(params: ReviewParams, ctx: ExtensionContext, _onUpdate?: UpdateFn, signal?: AbortSignal): Promise<PhaseResult> {
+	const { repo, base, target, runDir, guard } = prepareRunDir(params, ctx, signal);
 	const messages = base === EMPTY_TREE
 		? sh(repo, ["show", "-s", "--format=commit %H%n%an <%ae>%n%cd%n%n%B%n", "--date=short", target])
 		: sh(repo, ["log", "--format=commit %H%n%an <%ae>%n%cd%n%n%B%n", "--date=short", `${base}..${target}`]);
 	const diff = sh(repo, ["diff", "-U40", base, target]);
 	const diffText = `# Commit messages\n\n${messages}\n\n# Diff\n\n${diff}`;
-	const parallel = num(process.env.SHIKO_PARALLEL, 3);
-	const model = params.model;
+	writeFileSync(path.join(runDir, "PATCH.md"), diffText);
+	const warns: string[] = [];
 
-	// Live activity feed: per-stage thinking tail and current tool call, repainted through onUpdate.
-	const activity = new Map<string, StageActivity>();
-	let phase = "";
-	let repaintQueued = false;
-	const paint = () => {
-		if (repaintQueued || !onUpdate) return;
-		repaintQueued = true;
-		setTimeout(() => {
-			repaintQueued = false;
-			flushActivity();
-			const feed = [...activity]
-				.map(([name, a]) => `[${name}] ${a.state}${a.lastTool ? `\n  $ ${a.lastTool}` : ""}${a.thinking ? `\n  \u2026${a.thinking.slice(-220).replace(/\s+/g, " ")}` : ""}`)
-				.join("\n");
-			onUpdate({ content: [{ type: "text", text: `${phase}\n${feed}` }], details: { progress: phase } });
-		}, 400);
-	};
-	const report = (msg: string) => {
-		phase = msg;
-		paint();
-	};
-	const activityFile = (name: string) => path.join(runDir, `ACTIVITY-${name}.log`);
-	const flushActivity = (name?: string) => {
-		for (const [n, a] of activity) {
-			if (name && n !== name) continue;
-			if (!a.log) continue;
-			appendFileSync(activityFile(n), a.log);
-			a.log = "";
-		}
-	};
-	const makeEvent = (name: string) => (ev: Record<string, any>) => {
-		let a = activity.get(name);
-		if (!a) {
-			a = { state: "starting", thinking: "", lastTool: "", log: "" };
-			activity.set(name, a);
-		}
-		const ame = ev.assistantMessageEvent;
-		if (ame?.type === "thinking_delta") {
-			a.state = "thinking";
-			a.thinking += ame.delta;
-			a.log += ame.delta;
-			if (a.thinking.length > 600) a.thinking = a.thinking.slice(-600);
-			paint();
-		} else if (ame?.type === "text_delta") {
-			a.state = "writing verdict";
-			a.thinking = "";
-			a.lastTool = "";
-			a.log += ame.delta;
-			paint();
-		} else if (ev.type === "tool_execution_start") {
-			a.state = "running tool";
-			a.lastTool = briefArgs(ev.toolName, ev.args);
-			a.log += `\n[tool] ${a.lastTool}\n`;
-			paint();
-		} else if (ev.type === "tool_execution_end") {
-			a.state = "thinking";
-			a.lastTool = "";
-			flushActivity(name);
-			paint();
-		}
-	};
-
-	// Stage 1: parallel exploratory analysis (one combined pass in cheap mode).
 	let stageNames = PROFILE_STAGES[params.profile];
 	if (params.stages) {
 		const wanted = params.stages.split(",").map((s) => s.trim()).filter(Boolean);
 		stageNames = stageNames.filter((s) => wanted.includes(s));
 		const unknown = wanted.filter((w) => !PROFILE_STAGES[params.profile].includes(w));
 		if (stageNames.length === 0) throw new Error(`stages selected none of the ${params.profile} stages. Valid: ${PROFILE_STAGES[params.profile].join(", ")}${unknown.length ? `. Unknown for this profile: ${unknown.join(", ")}` : ""}.`);
-		if (unknown.length) report(`shiko: ignoring unknown stages for ${params.profile}: ${unknown.join(", ")}`);
+		if (unknown.length) warns.push(`ignoring unknown stages for ${params.profile}: ${unknown.join(", ")}`);
 	}
 	if (params.cheap) stageNames = ["combined"];
 	const overlays = languageOverlays(repo, base, target);
+	guard();
+	stageNames.forEach((s) => prepareStage(params.profile, s, repo, runDir, base, target, overlays, diffText));
 
-	report(`shiko: analyzing ${params.range || "HEAD"} with ${stageNames.length} stage(s) (profile ${params.profile})...`);
-	const runs = stageNames.map((s) => prepareStage(params.profile, s, repo, runDir, base, target, overlays, diffText));
-	const failedStages: string[] = [];
-	const stageResults = await mapWithLimit(runs, parallel, async (run) => {
-		guard();
-		try {
-			const out = await runPi(repo, run.sysFile, `Read ${run.taskFile} and perform your review stage.`, model, signal, makeEvent(run.name), sessionsDir);
-			flushActivity(run.name);
-			writeFileSync(path.join(runDir, `OUT-${run.name}.txt`), out);
-			let json = extractJson(out) as { concerns?: Concern[]; dismissed_concerns?: Concern[] } | null;
-			if (!json && out.trim()) {
-				try {
-					const repaired = extractJson(await repairJson(repo, model, out, signal)) as typeof json;
-					if (repaired && !(repaired as any).__repair_failed) {
-						json = repaired;
-						writeFileSync(path.join(runDir, `REPAIRED-${run.name}.json`), JSON.stringify(json, null, 2));
-					}
-				} catch {
-					/* handled below */
-				}
-			}
-			return { name: run.name, json };
-		} catch (e) {
-			if (signal?.aborted) throw e;
-			writeFileSync(path.join(runDir, `OUT-${run.name}.txt`), `stage run failed: ${(e as Error).message}`);
-			return { name: run.name, json: null };
-		}
-	});
+	const state: RunState = { repo, range: params.range || "HEAD", base, target, profile: params.profile, cheap: params.cheap, stageNames, model: params.model };
+	writeFileSync(path.join(runDir, "run.json"), JSON.stringify(state, null, 2));
 
-	const concerns: (Concern & { id: string; stage: string })[] = [];
-	const dismissed: (Concern & { id: string; stage: string })[] = [];
-	for (const r of stageResults) {
-		if (!r.json) {
-			failedStages.push(r.name);
-			report(`shiko: stage ${r.name} produced no parseable JSON (kept in OUT-${r.name}.txt)`);
-			continue;
-		}
-		for (const c of r.json.concerns || []) concerns.push({ ...c, id: `C${concerns.length + 1}`, stage: r.name });
-		for (const d of r.json.dismissed_concerns || []) dismissed.push({ ...d, id: `D${dismissed.length + 1}`, stage: r.name });
+	const lines = [`run: ${runDir}`, "", `stages: ${stageNames.join(", ")}`, ...(warns.length ? ["", ...warns.map((w) => `warning: ${w}`)] : []), ""];
+	lines.push(`next: in ONE assistant turn, call shiko_review action=stage ${stageNames.length} time(s), one per stage, each with run=${runDir} and stage=<name>. pi runs those calls in parallel and each gets its own block.`);
+	lines.push(`then: shiko_review action=verify run=${runDir}, then action=report run=${runDir}.`);
+	return { content: [{ type: "text", text: lines.join("\n") }], details: { phase: "analyze", tasks: [] } };
+}
+
+// context-mode on any box replaces a tool result over 4 KB with a Cut stub carrying a ctx_search
+// call, so every child prompt teaches the child to read its own large files back instead of
+// giving up on the stub and emitting a hollow envelope
+const STUB_RECOVER = 'If a tool result is replaced by a line starting with "Cut," follow the ctx_search call that line gives you and use the full text it returns before continuing.';
+
+
+// One analysis stage as its own tool call, so each stage streams and expands independently of the others.
+// The calls pi issues in one turn run side by side, bounded by the global child budget inside runPi.
+async function phaseStage(runDir: string, stageName: string, ctx: ExtensionToolContext, onUpdate?: UpdateFn, signal?: AbortSignal): Promise<PhaseResult> {
+	const st = readRun(runDir);
+	if (!st.stageNames.includes(stageName)) throw new Error(`stage ${stageName} is not in this run. Stages: ${st.stageNames.join(", ")}.`);
+	const sysFile = path.join(runDir, `SYS-${stageName}.md`);
+	const taskFile = path.join(runDir, `TASK-${stageName}.md`);
+	if (!existsSync(sysFile)) throw new Error(`${runDir} has no SYS-${stageName}.md, run action=analyze first.`);
+	if (existsSync(path.join(runDir, `OUT-${stageName}.txt`))) throw new Error(`stage ${stageName} already ran in this run, its output is in OUT-${stageName}.txt.`);
+	const sessionsDir = path.join(runDir, "sessions");
+	const tracker = makeTracker(onUpdate, runDir);
+	tracker.report(`shiko stage ${stageName}: running on the local endpoint...`);
+	const via = "local child";
+	let out: string;
+	try {
+		out = await runPi(st.repo, sysFile, `Read ${taskFile} and perform your review stage. ${STUB_RECOVER}`, st.model, signal, tracker.makeEvent(stageName), sessionsDir, ctx.sessionManager.getSessionId());
+	} catch (e) {
+		tracker.flushActivity(stageName);
+		writeFileSync(path.join(runDir, `OUT-${stageName}.txt`), `stage run failed: ${(e as Error).message}`);
+		throw e;
 	}
+	tracker.flushActivity(stageName);
+	writeFileSync(path.join(runDir, `OUT-${stageName}.txt`), out);
+	let json = extractJson(out) as { concerns?: Concern[]; dismissed_concerns?: Concern[] } | null;
+	if (!json && out.trim()) {
+		try {
+			const repaired = extractJson(await repairJson(st.repo, st.model, out, signal)) as typeof json;
+			if (repaired && !(repaired as any).__repair_failed) {
+				json = repaired;
+				writeFileSync(path.join(runDir, `REPAIRED-${stageName}.json`), JSON.stringify(json, null, 2));
+			}
+		} catch {
+			/* verify treats the raw output as an unparseable stage */
+		}
+	}
+	const concerns = json?.concerns || [];
+	const dismissed = json?.dismissed_concerns || [];
+	// the first line keeps the running header's shape, so the block reads the same before and after
+	const lines = [`[${stageName}] via ${via}`, `stage ${stageName}: ${concerns.length} concern(s), ${dismissed.length} dismissal(s)`, ...concerns.map((c) => `- ${clip(String(c.description || ""), 160)}`), ...dismissed.map((d) => `- dismissed: ${clip(String(d.description || ""), 120)}`), ""];
+	lines.push(json ? `output: ${path.join(runDir, `OUT-${stageName}.txt`)}` : `no parseable JSON, raw output kept in OUT-${stageName}.txt`);
+	return { content: [{ type: "text", text: lines.join("\n") }], details: { phase: `stage ${stageName}`, tasks: [taskText(runDir, stageName)] } };
+}
+
+// Phase 2: consolidate and classify every concern in one fresh pass, then one deep pass per contested item.
+async function phaseVerify(runDir: string, parentSession: string, onUpdate?: UpdateFn, signal?: AbortSignal): Promise<PhaseResult> {
+	const st = readRun(runDir);
+	const { repo, base, target, profile, model } = st;
+	const guard = () => {
+		if (signal?.aborted) throw new Error(`verify cancelled; partial output in ${runDir}`);
+	};
+	guard();
+	const sessionsDir = path.join(runDir, "sessions");
+	const parallel = num(process.env.SHIKO_PARALLEL, 3);
+	const tracker = makeTracker(onUpdate, runDir);
+	const passNames = ["verification"];
+	const { concerns, dismissed, failed: failedStages } = stageConcerns(runDir, st.stageNames);
+	const missing = failedStages.length ? ` Stages with no output yet: ${failedStages.join(", ")}.` : "";
 
 	if (concerns.length === 0 && dismissed.length === 0) {
-		const lines = [`# Patch review ${params.range || "HEAD"}`, ""];
-		if (failedStages.length) lines.push(`WARNING: ${failedStages.length} stage(s) produced no parseable JSON and contributed nothing: ${failedStages.join(", ")}. Raw output is in ${runDir}.`, "");
-		else lines.push(`No concerns raised by any analysis stage (${stageNames.join(", ")}).`);
-		lines.push(`Full output in ${runDir}.`);
-		const text = lines.join("\n");
-		writeFileSync(path.join(runDir, "SHIKO-REVIEW.md"), text);
-		return text;
+		writeFileSync(path.join(runDir, "VERIFIED.json"), JSON.stringify({ findings: [], dismissed_concerns: [], failedStages }, null, 2));
+		return { content: [{ type: "text", text: `run: ${runDir}\n\nnothing to verify, no stage produced concerns.${missing}\nnext: shiko_review action=report run=${runDir}` }], details: { phase: "verify", tasks: [] } };
 	}
 
-	// Stage 2: dedup, classify, and severity calibration in one fresh pass.
-	guard();
-	report(`shiko: verifying ${concerns.length} concern(s) and ${dismissed.length} dismissal(s)...`);
-	const verifySys = buildVerifySystem(params.profile, repo, base, target, runDir);
+	tracker.report(`shiko verify: ${concerns.length} concern(s) and ${dismissed.length} dismissal(s) from ${st.stageNames.length - failedStages.length} stage(s)...`);
+	const diffText = readFileSync(path.join(runDir, "PATCH.md"), "utf8");
+	const verifySys = buildVerifySystem(profile, repo, base, target, runDir);
 	const verifyTask = path.join(runDir, "TASK-verification.md");
 	writeFileSync(
 		verifyTask,
@@ -524,16 +638,17 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 			"Consolidate, verify, and classify every input id now. Emit your final JSON per the output contract in your instructions.",
 		].join("\n"),
 	);
-	let verifyOut = await runPi(repo, verifySys, `Read ${verifyTask} and perform the verification stage.`, model, signal, makeEvent("verification"), sessionsDir);
-	flushActivity("verification");
+	let verifyOut = await runPi(repo, verifySys, `Read ${verifyTask} and perform the verification stage. ${STUB_RECOVER}`, model, signal, tracker.makeEvent("verification"), sessionsDir, parentSession);
+	tracker.flushActivity("verification");
 	writeFileSync(path.join(runDir, "OUT-verification.txt"), verifyOut);
 	let verifyJson = extractJson(verifyOut);
 	const arraysOk = (j: unknown) => !!j && typeof j === "object" && Array.isArray((j as any).findings) && Array.isArray((j as any).dismissed_concerns) && Array.isArray((j as any).inconclusive_concerns);
 	if (!arraysOk(verifyJson)) {
 		// The verifier ran out of turns without emitting its verdict. One forced wrap-up retry.
-		report("shiko: verification produced no verdict JSON; retrying with a forced wrap-up...");
-		const retryOut = await runPi(repo, verifySys, `Read ${verifyTask}. A previous attempt already investigated these items and ran out of turns without emitting JSON. Investigate only what is essential, then emit your final verdict JSON now between the markers.`, model, signal, makeEvent("verification-retry"), sessionsDir);
-		flushActivity("verification-retry");
+		tracker.report("shiko verify: produced no verdict JSON; retrying with a forced wrap-up...");
+		const retryOut = await runPi(repo, verifySys, `Read ${verifyTask}. A previous attempt already investigated these items and ran out of turns without emitting JSON. Investigate only what is essential, then emit your final verdict JSON now between the markers. ${STUB_RECOVER}`, model, signal, tracker.makeEvent("verification-retry"), sessionsDir, parentSession);
+		tracker.flushActivity("verification-retry");
+		passNames.push("verification-retry");
 		writeFileSync(path.join(runDir, "OUT-verification-retry.txt"), retryOut);
 		verifyJson = extractJson(retryOut) ?? verifyJson;
 		if (!arraysOk(verifyJson) && retryOut.trim()) {
@@ -555,18 +670,17 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 	const finalDismissed = [...(vj.dismissed_concerns || [])];
 	const inconclusive = vj.inconclusive_concerns || [];
 
-	// Stage 3: dedicated deep pass per contested finding.
 	if (inconclusive.length > 0) {
 		guard();
-		report(`shiko: deep-verifying ${inconclusive.length} contested finding(s)...`);
-		const pvSys = buildPostVerifySystem(params.profile, repo, base, target, runDir);
+		tracker.report(`shiko verify: deep-verifying ${inconclusive.length} contested finding(s)...`);
+		const pvSys = buildPostVerifySystem(profile, repo, base, target, runDir);
 		const pvResults = await mapWithLimit(inconclusive, parallel, async (item, i) => {
 			guard();
 			try {
 				const taskFile = path.join(runDir, `TASK-post-verification-${i + 1}.md`);
 				writeFileSync(taskFile, `# Contested candidate\n\nBaseline SHA: ${base}. Target SHA: ${target}.\n\n\`\`\`json\n${JSON.stringify(item, null, 2)}\n\`\`\`\n\nVerify this single candidate now per your instructions and emit the final JSON.`);
-				const out = await runPi(repo, pvSys, `Read ${taskFile} and verify this finding.`, model, signal, makeEvent(`deep-verify-${i + 1}`), sessionsDir);
-				flushActivity(`deep-verify-${i + 1}`);
+				const out = await runPi(repo, pvSys, `Read ${taskFile} and verify this finding. ${STUB_RECOVER}`, model, signal, tracker.makeEvent(`deep-verify-${i + 1}`), sessionsDir, parentSession);
+				tracker.flushActivity(`deep-verify-${i + 1}`);
 				writeFileSync(path.join(runDir, `OUT-post-verification-${i + 1}.txt`), out);
 				type PvResult = { findings?: Record<string, unknown>[]; dismissed_concerns?: Record<string, unknown>[] };
 				let json = extractJson(out) as PvResult | null;
@@ -593,11 +707,36 @@ async function runReview(params: ReviewParams, ctx: ExtensionContext, onUpdate?:
 			findings.push(...(r.findings || []));
 			finalDismissed.push(...(r.dismissed_concerns || []));
 		}
+		for (let i = 0; i < inconclusive.length; i++) passNames.push(`deep-verify-${i + 1}`);
 	}
 
-	const text = renderReport(params, base, target, runDir, findings, finalDismissed, failedStages);
-	writeFileSync(path.join(runDir, "SHIKO-REVIEW.md"), text);
-	return text;
+	writeFileSync(path.join(runDir, "VERIFIED.json"), JSON.stringify({ findings, dismissed_concerns: finalDismissed, failedStages }, null, 2));
+	const lines = [`run: ${runDir}`, "", `${findings.length} finding(s), ${finalDismissed.length} dismissed.`];
+	for (const f of findings) lines.push(`- [${String(f.severity || "Unverified")}] ${clip(String(f.problem || f.description || ""), 160)}`);
+	lines.push("", `next: shiko_review action=report run=${runDir}`);
+	return { content: [{ type: "text", text: lines.join("\n") }], details: { phase: "verify", tasks: passNames.map((n) => taskText(runDir, n)) } };
+}
+
+// Phase 3: severity-calibrated markdown report from the verdicts written by verify.
+async function phaseReport(runDir: string): Promise<PhaseResult> {
+	const st = readRun(runDir);
+	let findings: Record<string, unknown>[] = [];
+	let dismissed: Record<string, unknown>[] = [];
+	let failedStages: string[] = [];
+	if (existsSync(path.join(runDir, "VERIFIED.json"))) {
+		const v = JSON.parse(readFileSync(path.join(runDir, "VERIFIED.json"), "utf8"));
+		findings = v.findings || [];
+		dismissed = v.dismissed_concerns || [];
+		failedStages = v.failedStages || [];
+	} else {
+		const raised = stageConcerns(runDir, st.stageNames);
+		if (raised.concerns.length || raised.dismissed.length) throw new Error(`${runDir} has concerns but no VERIFIED.json, run action=verify before action=report.`);
+		failedStages = raised.failed;
+	}
+	const text = renderReport({ range: st.range, profile: st.profile, cheap: st.cheap, cwd: st.repo }, st.base, st.target, runDir, findings, dismissed, failedStages);
+	const reportPath = path.join(runDir, "SHIKO-REVIEW.md");
+	writeFileSync(reportPath, text);
+	return { content: [{ type: "text", text: `report: ${reportPath}\n\n${text}` }], details: { phase: "report", tasks: [], note: reportPath } };
 }
 
 function buildVerifySystem(profile: Profile, repo: string, base: string, target: string, runDir: string): string {
@@ -684,13 +823,36 @@ function renderReport(params: ReviewParams, base: string, target: string, runDir
 }
 
 const Params = Type.Object({
-	range: Type.Optional(Type.String({ description: "Commit or range, e.g. HEAD or HEAD~3..HEAD. Default HEAD." })),
-	profile: Type.Optional(Type.Union([Type.Literal("generic"), Type.Literal("linux")], { description: "Review profile. Default generic." })),
-	cheap: Type.Optional(Type.Boolean({ description: "Combine all analysis stages into one pass to save tokens." })),
-	stages: Type.Optional(Type.String({ description: "Comma-separated subset of analysis stages." })),
+	action: Type.Optional(Type.Union([Type.Literal("analyze"), Type.Literal("stage"), Type.Literal("verify"), Type.Literal("report")], { description: "Pipeline phase to run. Default analyze." })),
+	run: Type.Optional(Type.String({ description: "Run directory returned by the analyze phase. Required for stage, verify and report." })),
+	stage: Type.Optional(Type.String({ description: "Stage name to run, one of the analyze stage list. For action=stage only." })),
+	range: Type.Optional(Type.String({ description: "Commit or range, e.g. HEAD or HEAD~3..HEAD. Default HEAD. Analyze only." })),
+	profile: Type.Optional(Type.Union([Type.Literal("generic"), Type.Literal("linux")], { description: "Review profile. Default generic. Analyze only." })),
+	cheap: Type.Optional(Type.Boolean({ description: "Combine all analysis stages into one pass to save tokens. Analyze only." })),
+	stages: Type.Optional(Type.String({ description: "Comma-separated subset of analysis stages. Analyze only." })),
 	model: Type.Optional(Type.String({ description: "Model for stage subprocesses, e.g. provider/id. Default: current default model." })),
-	cwd: Type.Optional(Type.String({ description: "Repository directory. Default: session cwd." })),
+	cwd: Type.Optional(Type.String({ description: "Repository directory. Default: session cwd. Analyze only." })),
 });
+
+// Collapsed shows the phase summary, expanded adds the full text of every stage or pass in its own section.
+function renderPhaseResult(result: { content: { type: string; text?: string }[] }, details: PhaseDetails | undefined, expanded: boolean, isPartial: boolean, theme: any, keyHint: (k: string, d: string) => string) {
+	const text = (result.content || []).filter((c) => c.type === "text").map((c) => c.text || "").join("\n");
+	const lines = text.split("\n");
+	const PREVIEW = 14;
+	const parts: string[] = [];
+	if (!expanded && !isPartial && lines.length > PREVIEW) {
+		parts.push(lines.slice(0, PREVIEW).join("\n"));
+		parts.push(theme.fg("dim", `(${lines.length - PREVIEW} more line(s), ${keyHint("app.tools.expand", "to expand")} or click)`));
+	} else {
+		parts.push(text);
+	}
+	if (expanded && details?.tasks?.length) {
+		for (const t of details.tasks) {
+			parts.push("", theme.bold(`=== ${t.name} ===`), t.text);
+		}
+	}
+	return new Text(parts.join("\n"), 0, 0);
+}
 
 export default function shikoExtension(pi: ExtensionAPI) {
 	// Orphan guard: never leave headless stage processes behind when the session goes away.
@@ -701,33 +863,45 @@ export default function shikoExtension(pi: ExtensionAPI) {
 	});
 	process.once("exit", () => killAllChildren());
 
-	const run = async (params: ReviewParams, ctx: ExtensionContext, onUpdate?: any, signal?: AbortSignal) => {
-		if (shutdown) throw new Error("session is shutting down");
-		return runReview(params, ctx, onUpdate, signal);
-	};
-
 	pi.registerTool({
 		name: "shiko_review",
 		label: "Shiko Review",
-		description: "Multi-stage Sashiko-style correctness review of commits in a git repository: parallel analysis stages, independent verification, and a severity-calibrated report.",
-		promptSnippet: "Review commits for correctness with the sashiko multi-stage pipeline",
-		promptGuidelines: ["Use shiko_review when the user asks to review commits or patches for correctness, bugs, or a sashiko-style review. It reads only commits, never the uncommitted working tree."],
+		description: "Run one phase of the sashiko multi-stage patch review: action=analyze extracts the patch and prepares the stages, action=stage runs one analysis stage, action=verify consolidates and deep-verifies the concerns, action=report renders the severity-calibrated report. Run the phases in that order, passing the run directory from analyze to the later phases. Each phase and each stage is its own history entry.",
+		promptSnippet: "Run one phase of the sashiko multi-stage patch review (analyze, stage, verify, report)",
+		promptGuidelines: [
+			"Use shiko_review when the user asks to review commits or patches for correctness, bugs, or a sashiko-style review. It reads only commits, never the uncommitted working tree.",
+			"Call action=analyze first. Then, in ONE assistant turn, call action=stage once per stage from the returned stage list, all with the same run directory, so pi runs the stage calls in parallel and each stage gets its own block.",
+			"After all stage calls finish, call action=verify with the same run directory, then action=report. Finish the phases in order, jumping between phases just slows down the review.",
+		],
 		parameters: Params,
 		async execute(_id, p, signal, onUpdate, ctx) {
-			const text = await run(
-				{
-					range: p.range || "HEAD",
-					profile: p.profile || "generic",
-					cheap: p.cheap === true,
-					stages: p.stages,
-					model: p.model,
-					cwd: p.cwd || ctx.cwd,
-				},
-				ctx,
-				onUpdate,
-				signal,
-			);
-			return { content: [{ type: "text", text }], details: { report: text } };
+			if (shutdown) throw new Error("session is shutting down");
+			const action = p.action || "analyze";
+			if (action === "analyze") {
+				return phaseAnalyze(
+					{
+						range: p.range || "HEAD",
+						profile: p.profile || "generic",
+						cheap: p.cheap === true,
+						stages: p.stages,
+						model: p.model,
+						cwd: p.cwd || ctx.cwd,
+					},
+					ctx,
+					onUpdate,
+					signal,
+				);
+			}
+			if (!p.run) throw new Error(`action=${action} needs the run directory returned by action=analyze.`);
+			if (action === "stage") {
+				if (!p.stage) throw new Error("action=stage needs stage=<name> from the analyze stage list.");
+				return phaseStage(p.run, p.stage, ctx, onUpdate, signal);
+			}
+			if (action === "verify") return phaseVerify(p.run, ctx.sessionManager.getSessionId(), onUpdate, signal);
+			return phaseReport(p.run);
+		},
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			return renderPhaseResult(result, result.details as PhaseDetails | undefined, expanded, isPartial, theme, context.keyHint);
 		},
 	});
 
