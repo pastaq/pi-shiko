@@ -4,6 +4,12 @@ All notable changes to pi-shiko are documented here. The release workflow
 prepends an entry per dispatch, generated from the conventional commit subjects
 since the previous tag, and publishes that same tree to npm.
 
+## [0.2.1] - 2026-12-31
+
+### Bug fixes
+
+- Add manifest to avoid markdown collisions
+
 ## [0.2.0] - 2026-12-31
 
 ### Features
