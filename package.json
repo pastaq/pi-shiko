@@ -1,6 +1,6 @@
 {
   "name": "pi-shiko",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Sashiko-style multi-stage patch review inside pi. Fresh-context analysis stages, independent verification, severity-calibrated reports.",
   "keywords": [
     "pi-package",

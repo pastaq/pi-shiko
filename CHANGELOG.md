@@ -4,6 +4,21 @@ All notable changes to pi-shiko are documented here. The release workflow
 prepends an entry per dispatch, generated from the conventional commit subjects
 since the previous tag, and publishes that same tree to npm.
 
+## [0.2.0] - 2026-12-31
+
+### Features
+
+- dispatch stages across the slice-of-pi fleet
+- run each phase and stage as its own tool call
+
+### Bug fixes
+
+- parse equals-form flags out of the /shiko arguments
+
+### Chores
+
+- Fixup gitignore.
+
 ## [0.1.1] - 2026-12-28
 
 ### Chores
