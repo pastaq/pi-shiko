@@ -20,6 +20,11 @@
   "license": "MIT",
   "author": "Derek J. Clark",
   "type": "module",
+  "pi": {
+    "extensions": ["./extensions/shiko.ts"],
+    "skills": ["./skills"],
+    "prompts": ["./prompts/shiko.md"]
+  },
   "files": [
     "package.json",
     "README.md",
