@@ -60,11 +60,18 @@ Sashiko's local review protocol against commits in the current repository:
 | `cheap` | fold all analysis stages into a single pass (`--cheap` equivalent) |
 | `stages` | run a subset of analysis stages |
 | `model` | model pattern for stage subprocesses |
+| `thinking` | thinking level for every stage child, one of `off minimal low medium high xhigh max` |
 | `SHIKO_PARALLEL` | how many deep-verify passes run at once inside `verify` (default 3). Stage calls fan out through pi's own parallel tool execution and the fleet queue. |
 | `SHIKO_LOCAL_STAGES` | set to skip fleet dispatch and run every stage as a local child, one at a time. |
 | `SHIKO_MAX_CHILDREN` | global cap on live child processes across all runs (default 8) |
 | `SHIKO_STAGE_TIMEOUT_MIN` | wall clock per stage child in minutes (default 45) |
 | `SHIKO_NE_CHILDREN` | set it and stage children load zero extensions (unattended runs, see below) |
+| `SHIKO_THINKING` | thinking level for every stage child, same values as the `thinking` option, the option wins |
+
+An unset level passes no flag and leaves pi's own default in charge. The JSON repair
+child always runs at thinking `off`. Each stage block names the level that actually
+ran after pi clamps the ask to the model, or says `not available` when this side
+cannot confirm it. A slice-of-pi `/lease thinking` cap bounds a fleet stage.
 
 Stage children inherit the session's extensions. When a permission system is
 installed, each child names its parent session through

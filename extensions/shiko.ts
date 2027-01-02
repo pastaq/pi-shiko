@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from "@eare
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -49,6 +49,7 @@ interface ReviewParams {
 	cheap: boolean;
 	stages?: string;
 	model?: string;
+	thinking?: string;
 	cwd: string;
 }
 
@@ -186,6 +187,14 @@ const num = (v: string | undefined, d: number) => {
 	const n = Number(v);
 	return Number.isFinite(n) && n > 0 ? n : d;
 };
+// pi's thinking ladder, a knob naming anything outside it falls back to unset the same way num() falls back.
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const levelOf = (v: string | undefined) => (v && THINKING_LEVELS.includes(v) ? v : undefined);
+// how a phase names the level that ran, and an answer this side cannot confirm says not available
+const levelText = (asked: string | undefined, used: string | undefined) => {
+	if (used) return asked && used !== asked ? `thinking ${used}, asked ${asked}` : `thinking ${used}`;
+	return asked ? "thinking not available" : "";
+};
 // Seven or eight stage tool calls run at once under pi's parallel tool execution, so the budget fits a whole analyze round.
 const MAX_CHILDREN = num(process.env.SHIKO_MAX_CHILDREN, 8);
 let childWaiters: (() => void)[] = [];
@@ -210,6 +219,25 @@ function briefArgs(toolName: string, args: Record<string, unknown> | undefined):
 	return s.length > 90 ? s.slice(0, 90) + "\u2026" : s;
 }
 
+// pi records the resolved level in the child session at startup, after clamping it to the model,
+// so the last thinking_level_change entry names the level that really ran. The session id arrives
+// on the json stream's header line, which keeps the file lookup exact when children run side by side.
+function readUsedLevel(sessionsDir: string, sid: string): string | undefined {
+	if (!sid) return undefined;
+	const file = readdirSync(sessionsDir).find((f) => f.endsWith(`_${sid}.jsonl`));
+	if (!file) return undefined;
+	let used: string | undefined;
+	for (const line of readFileSync(path.join(sessionsDir, file), "utf8").split("\n")) {
+		try {
+			const e = JSON.parse(line);
+			if (e?.type === "thinking_level_change") used = e.thinkingLevel;
+		} catch {
+			/* a partial line is not an entry, skip it */
+		}
+	}
+	return used;
+}
+
 // Runs one headless stage and forwards its live thinking and tool activity through onEvent.
 async function runPi(
 	repo: string,
@@ -220,11 +248,15 @@ async function runPi(
 	onEvent: (e: Record<string, any>) => void,
 	sessionDir: string,
 	parentSession: string,
+	thinking: string | undefined,
+	usedOut?: { level?: string },
 ): Promise<string> {
 	// Stage sessions are kept for native thinking-block replay but stored under the run directory,
 	// so a review never pollutes pi -r of the repo it reviews.
 	const args = ["-p", "--session-dir", sessionDir, "--no-skills", "--no-prompt-templates", "--no-context-files", "--mode", "json", "--tools", "read,bash", "--append-system-prompt", sysFile];
 	if (model) args.push("--model", model);
+	// Unset passes no flag at all, which leaves pi's own startup resolution in charge.
+	if (thinking) args.push("--thinking", thinking);
 	// Headless escape hatch, children load no extensions so a permission ask has no UI to stall an unattended run.
 	if (process.env.SHIKO_NE_CHILDREN) args.push("--no-extensions");
 	args.push(userPrompt);
@@ -239,6 +271,7 @@ async function runPi(
 		let buffer = "";
 		let stderr = "";
 		let finalText = "";
+		let sid = "";
 		const kill = () => child.kill("SIGTERM");
 		const timer = setTimeout(() => {
 			kill();
@@ -258,6 +291,7 @@ async function runPi(
 				} catch {
 					continue;
 				}
+				if (ev.type === "session" && ev.id) sid = String(ev.id);
 				if (ev.type === "message_end" && ev.message?.role === "assistant") {
 					const text = (ev.message.content || []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
 					if (text) finalText = text;
@@ -278,14 +312,21 @@ async function runPi(
 			childWaiters.shift()?.();
 			if (signal?.aborted) reject(new Error("stage cancelled"));
 			else if (code !== 0) reject(new Error(`pi stage exited ${code}: ${stderr.slice(0, 400)}`));
-			else resolve(finalText);
+			else {
+				// always record what the child actually ran at, even when nothing was asked
+				const used = readUsedLevel(sessionDir, sid);
+				if (usedOut) usedOut.level = used;
+				onEvent({ type: "shiko_thinking", asked: thinking, used });
+				resolve(finalText);
+			}
 		});
 	});
 }
 
 // Small text-only pi call, no tools, to re-serialize a stage's near-miss output as valid JSON.
 async function repairJson(repo: string, model: string | undefined, raw: string, signal?: AbortSignal): Promise<string> {
-	const args = ["-p", "--no-session", "--no-skills", "--no-context-files", "--no-tools", "--mode", "text", "Output ONLY a corrected JSON object between the lines `<<<SHIKO_JSON` and `SHIKO_JSON>>>`, identical in content to the broken output below, with every string value properly quoted and escaped. Fix nothing else. If the broken output contains no JSON object at all, do not invent one: output exactly `<<<SHIKO_JSON` then {\"__repair_failed\": true} then `SHIKO_JSON>>>`.\n\nBROKEN OUTPUT:\n" + raw.slice(0, 20000)];
+	// The repair child only re-serialises text, so it always runs at thinking off whatever the run asked for.
+	const args = ["-p", "--no-session", "--no-skills", "--no-context-files", "--no-tools", "--thinking", "off", "--mode", "text", "Output ONLY a corrected JSON object between the lines `<<<SHIKO_JSON` and `SHIKO_JSON>>>`, identical in content to the broken output below, with every string value properly quoted and escaped. Fix nothing else. If the broken output contains no JSON object at all, do not invent one: output exactly `<<<SHIKO_JSON` then {\"__repair_failed\": true} then `SHIKO_JSON>>>`.\n\nBROKEN OUTPUT:\n" + raw.slice(0, 20000)];
 	if (model) args.splice(5, 0, "--model", model);
 	await acquireChildSlot(signal);
 	return new Promise((resolve, reject) => {
@@ -385,6 +426,7 @@ interface RunState {
 	cheap: boolean;
 	stageNames: string[];
 	model?: string;
+	thinking?: string;
 }
 
 const DETAIL_CAP = 20_000;
@@ -491,6 +533,9 @@ function makeTracker(onUpdate: UpdateFn | undefined, runDir: string) {
 			a.lastTool = "";
 			flushActivity(name);
 			paint();
+		} else if (ev.type === "shiko_thinking") {
+			const text = levelText(ev.asked, ev.used);
+			if (text) report(`shiko ${name}: ${text}`);
 		}
 	};
 	const makeFleetFeed = (name: string) => (update: { content?: { type: string; text?: string }[]; details?: Record<string, any> }) => {
@@ -556,7 +601,7 @@ async function phaseAnalyze(params: ReviewParams, ctx: ExtensionContext, _onUpda
 	guard();
 	stageNames.forEach((s) => prepareStage(params.profile, s, repo, runDir, base, target, overlays, diffText));
 
-	const state: RunState = { repo, range: params.range || "HEAD", base, target, profile: params.profile, cheap: params.cheap, stageNames, model: params.model };
+	const state: RunState = { repo, range: params.range || "HEAD", base, target, profile: params.profile, cheap: params.cheap, stageNames, model: params.model, thinking: levelOf(params.thinking ?? process.env.SHIKO_THINKING) };
 	writeFileSync(path.join(runDir, "run.json"), JSON.stringify(state, null, 2));
 
 	const lines = [`run: ${runDir}`, "", `stages: ${stageNames.join(", ")}`, ...(warns.length ? ["", ...warns.map((w) => `warning: ${w}`)] : []), ""];
@@ -579,6 +624,7 @@ interface StageTask {
 	name: string;
 	repo: string;
 	model?: string;
+	thinking?: string;
 	sysFile: string;
 	taskFile: string;
 	sessionsDir: string;
@@ -620,6 +666,7 @@ function runQueuedStage(
 	ctx: ExtensionToolContext,
 	repo: string,
 	model: string | undefined,
+	thinking: string | undefined,
 	stageName: string,
 	sysFile: string,
 	taskFile: string,
@@ -632,6 +679,7 @@ function runQueuedStage(
 			name: stageName,
 			repo,
 			model,
+			thinking,
 			sysFile,
 			taskFile,
 			sessionsDir,
@@ -688,6 +736,12 @@ async function pickFleetBox(ctx: ExtensionToolContext): Promise<string | null> {
 // run locally. Anything else non-success counts as a dead worker and rejoins the queue.
 const FLEET_BUSY_HEADS = ["no fleet slot is idle", "no idle/unclaimed candidate", "waiting for a child on this session's own box", "delegation is off"];
 
+// slice-of-pi names the level that ran in the subagent's result text, and no match means this side cannot confirm it
+const fleetLevel = (text: string) => {
+	const m = /thinking[: ]+(off|minimal|low|medium|high|xhigh|max)\b/i.exec(text);
+	return m ? m[1].toLowerCase() : undefined;
+};
+
 // context-mode on any box replaces a tool result over 4 KB with a Cut stub carrying a ctx_search
 // call, so every child prompt teaches the child to read its own large files back instead of
 // giving up on the stub and emitting a hollow envelope
@@ -737,7 +791,9 @@ async function tryFleetStage(t: StageTask): Promise<FleetOutcome> {
 		STUB_RECOVER,
 	].join(" ");
 	const waitSeconds = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45) * 60;
-	const raw = await t.ctx.executeTool(FLEET_TOOL, { task, wait: true, wait_seconds: waitSeconds, cwd: t.repo, model: box }, { onUpdate: t.tracker.makeFleetFeed(t.name), signal: t.signal });
+	const toolArgs: Record<string, unknown> = { task, wait: true, wait_seconds: waitSeconds, cwd: t.repo, model: box };
+	if (t.thinking) toolArgs.thinking = t.thinking;
+	const raw = await t.ctx.executeTool(FLEET_TOOL, toolArgs, { onUpdate: t.tracker.makeFleetFeed(t.name), signal: t.signal });
 	// executeTool answers with a wrapper, the actual tool result sits under a result field
 	const res = (raw as { result?: typeof raw })?.result ?? raw;
 	const text = await uncutText(t.ctx, (res.content ?? [])
@@ -769,7 +825,10 @@ async function dispatchStage(t: StageTask) {
 		}
 		if (res.status === "ran") {
 			// the box only returns to the pool when settle clears it, so the next stage gets it
-			t.settle({ out: res.out, via: `fleet box ${busyFleetBoxes.get(t) ?? "?"}` });
+			const used = t.thinking ? fleetLevel(res.out) : undefined;
+			t.tracker.makeEvent(t.name)({ type: "shiko_thinking", asked: t.thinking, used });
+			const note = levelText(t.thinking, used);
+			t.settle({ out: res.out, via: `fleet box ${busyFleetBoxes.get(t) ?? "?"}${note ? `, ${note}` : ""}` });
 			return;
 		}
 		busyFleetBoxes.delete(t);
@@ -800,8 +859,10 @@ async function dispatchStage(t: StageTask) {
 	localBusy = true;
 	t.tracker.report(`shiko stage ${t.name}: running on the local endpoint...`);
 	try {
-		const out = await runPi(t.repo, t.sysFile, `Read ${t.taskFile} and perform your review stage. ${STUB_RECOVER}`, t.model, t.signal, t.tracker.makeEvent(t.name), t.sessionsDir, t.parentSession);
-		t.settle({ out, via: "local child" });
+		const usedOut: { level?: string } = {};
+		const out = await runPi(t.repo, t.sysFile, `Read ${t.taskFile} and perform your review stage. ${STUB_RECOVER}`, t.model, t.signal, t.tracker.makeEvent(t.name), t.sessionsDir, t.parentSession, t.thinking, usedOut);
+		const note = levelText(t.thinking, usedOut.level);
+		t.settle({ out, via: `local child${note ? `, ${note}` : ""}` });
 	} catch (e) {
 		t.settle(null, e as Error);
 	} finally {
@@ -825,7 +886,7 @@ async function phaseStage(runDir: string, stageName: string, ctx: ExtensionToolC
 	let out: string;
 	let via: string;
 	try {
-		const r = await runQueuedStage(ctx, st.repo, st.model, stageName, sysFile, taskFile, sessionsDir, tracker, signal);
+		const r = await runQueuedStage(ctx, st.repo, st.model, st.thinking, stageName, sysFile, taskFile, sessionsDir, tracker, signal);
 		out = r.out;
 		via = r.via;
 	} catch (e) {
@@ -858,7 +919,7 @@ async function phaseStage(runDir: string, stageName: string, ctx: ExtensionToolC
 // Phase 2: consolidate and classify every concern in one fresh pass, then one deep pass per contested item.
 async function phaseVerify(runDir: string, parentSession: string, onUpdate?: UpdateFn, signal?: AbortSignal): Promise<PhaseResult> {
 	const st = readRun(runDir);
-	const { repo, base, target, profile, model } = st;
+	const { repo, base, target, profile, model, thinking } = st;
 	const guard = () => {
 		if (signal?.aborted) throw new Error(`verify cancelled; partial output in ${runDir}`);
 	};
@@ -895,7 +956,7 @@ async function phaseVerify(runDir: string, parentSession: string, onUpdate?: Upd
 			"Consolidate, verify, and classify every input id now. Emit your final JSON per the output contract in your instructions.",
 		].join("\n"),
 	);
-	let verifyOut = await runPi(repo, verifySys, `Read ${verifyTask} and perform the verification stage. ${STUB_RECOVER}`, model, signal, tracker.makeEvent("verification"), sessionsDir, parentSession);
+	let verifyOut = await runPi(repo, verifySys, `Read ${verifyTask} and perform the verification stage. ${STUB_RECOVER}`, model, signal, tracker.makeEvent("verification"), sessionsDir, parentSession, thinking);
 	tracker.flushActivity("verification");
 	writeFileSync(path.join(runDir, "OUT-verification.txt"), verifyOut);
 	let verifyJson = extractJson(verifyOut);
@@ -903,7 +964,7 @@ async function phaseVerify(runDir: string, parentSession: string, onUpdate?: Upd
 	if (!arraysOk(verifyJson)) {
 		// The verifier ran out of turns without emitting its verdict. One forced wrap-up retry.
 		tracker.report("shiko verify: produced no verdict JSON; retrying with a forced wrap-up...");
-		const retryOut = await runPi(repo, verifySys, `Read ${verifyTask}. A previous attempt already investigated these items and ran out of turns without emitting JSON. Investigate only what is essential, then emit your final verdict JSON now between the markers. ${STUB_RECOVER}`, model, signal, tracker.makeEvent("verification-retry"), sessionsDir, parentSession);
+		const retryOut = await runPi(repo, verifySys, `Read ${verifyTask}. A previous attempt already investigated these items and ran out of turns without emitting JSON. Investigate only what is essential, then emit your final verdict JSON now between the markers. ${STUB_RECOVER}`, model, signal, tracker.makeEvent("verification-retry"), sessionsDir, parentSession, thinking);
 		tracker.flushActivity("verification-retry");
 		passNames.push("verification-retry");
 		writeFileSync(path.join(runDir, "OUT-verification-retry.txt"), retryOut);
@@ -936,7 +997,7 @@ async function phaseVerify(runDir: string, parentSession: string, onUpdate?: Upd
 			try {
 				const taskFile = path.join(runDir, `TASK-post-verification-${i + 1}.md`);
 				writeFileSync(taskFile, `# Contested candidate\n\nBaseline SHA: ${base}. Target SHA: ${target}.\n\n\`\`\`json\n${JSON.stringify(item, null, 2)}\n\`\`\`\n\nVerify this single candidate now per your instructions and emit the final JSON.`);
-				const out = await runPi(repo, pvSys, `Read ${taskFile} and verify this finding. ${STUB_RECOVER}`, model, signal, tracker.makeEvent(`deep-verify-${i + 1}`), sessionsDir, parentSession);
+				const out = await runPi(repo, pvSys, `Read ${taskFile} and verify this finding. ${STUB_RECOVER}`, model, signal, tracker.makeEvent(`deep-verify-${i + 1}`), sessionsDir, parentSession, thinking);
 				tracker.flushActivity(`deep-verify-${i + 1}`);
 				writeFileSync(path.join(runDir, `OUT-post-verification-${i + 1}.txt`), out);
 				type PvResult = { findings?: Record<string, unknown>[]; dismissed_concerns?: Record<string, unknown>[] };
@@ -1088,6 +1149,7 @@ const Params = Type.Object({
 	cheap: Type.Optional(Type.Boolean({ description: "Combine all analysis stages into one pass to save tokens. Analyze only." })),
 	stages: Type.Optional(Type.String({ description: "Comma-separated subset of analysis stages. Analyze only." })),
 	model: Type.Optional(Type.String({ description: "Model for stage subprocesses, e.g. provider/id. Default: current default model." })),
+	thinking: Type.Optional(Type.Union([Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"), Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max")], { description: "Thinking level for every stage child, clamped down by the target model, and a slice-of-pi /lease thinking cap can bound a fleet stage. Unset leaves pi's own default. Analyze only." })),
 	cwd: Type.Optional(Type.String({ description: "Repository directory. Default: session cwd. Analyze only." })),
 });
 
@@ -1142,6 +1204,7 @@ export default function shikoExtension(pi: ExtensionAPI) {
 						cheap: p.cheap === true,
 						stages: p.stages,
 						model: p.model,
+						thinking: p.thinking,
 						cwd: p.cwd || ctx.cwd,
 					},
 					ctx,
