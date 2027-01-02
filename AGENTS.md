@@ -65,6 +65,10 @@ cannot be unstored, only rewritten.
   hung the whole tool call forever.
 - Nothing outlives the review. Every child is killed on cancel, on per-stage timeout and on `session_shutdown`,
   so an aborted or crashed review leaves no orphaned `pi -p` on the host.
+- A malformed or cut envelope self-heals before it is ever dropped. `runPi` resumes the child's
+  own session once through `--session` for a clean re-emit, a fleet stage finds its child sidecar
+  in slice-of-pi's children temp dir by the task path its first prompt names, and the balance-close
+  salvage never invents content past the cut, it only closes open containers and the stage line says so.
 - A contested item is never silently dropped. Failed, unparseable and repair-failed deep passes return the item
   with severity `Unverified` rather than nothing, and an unrecognized severity string falls to `Unverified`
   instead of vanishing from the report. The honest placeholder beats a clean-looking report.

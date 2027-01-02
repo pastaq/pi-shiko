@@ -73,6 +73,11 @@ child always runs at thinking `off`. Each stage block names the level that actua
 ran after pi clamps the ask to the model, or says `not available` when this side
 cannot confirm it. A slice-of-pi `/lease thinking` cap bounds a fleet stage.
 
+When a child's JSON envelope comes back malformed or cut off, shiko resumes that
+child's own session once and asks for a clean re-emit, which prefills almost free
+on a warm slot. If no session can be found, the envelope is closed at the cut point
+as a last resort and the stage line says the tail is gone.
+
 Stage children inherit the session's extensions. When a permission system is
 installed, each child names its parent session through
 `PI_SUBAGENT_PARENT_SESSION` at spawn, so a blocked command forwards its

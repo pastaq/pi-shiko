@@ -3,6 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -249,11 +250,14 @@ async function runPi(
 	sessionDir: string,
 	parentSession: string,
 	thinking: string | undefined,
-	usedOut?: { level?: string },
+	usedOut?: { level?: string; sid?: string },
+	resumeSid?: string,
 ): Promise<string> {
 	// Stage sessions are kept for native thinking-block replay but stored under the run directory,
 	// so a review never pollutes pi -r of the repo it reviews.
 	const args = ["-p", "--session-dir", sessionDir, "--no-skills", "--no-prompt-templates", "--no-context-files", "--mode", "json", "--tools", "read,bash", "--append-system-prompt", sysFile];
+	// resuming a cut child continues its own recorded session instead of starting fresh
+	if (resumeSid) args.splice(3, 0, "--session", resumeSid);
 	if (model) args.push("--model", model);
 	// Unset passes no flag at all, which leaves pi's own startup resolution in charge.
 	if (thinking) args.push("--thinking", thinking);
@@ -262,7 +266,7 @@ async function runPi(
 	args.push(userPrompt);
 	const timeoutMin = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45);
 	await acquireChildSlot(signal);
-	return new Promise((resolve, reject) => {
+	const ran = await new Promise<{ text: string; sid: string }>((resolve, reject) => {
 		// stdin ignored: pi -p waits for EOF on an open piped stdin and would hang.
 		// PI_SUBAGENT_PARENT_SESSION is the whole subagent contract, the child forwards permission asks to the parent session's UI.
 		const env = parentSession ? { ...process.env, PI_SUBAGENT_PARENT_SESSION: parentSession } : process.env;
@@ -312,15 +316,23 @@ async function runPi(
 			childWaiters.shift()?.();
 			if (signal?.aborted) reject(new Error("stage cancelled"));
 			else if (code !== 0) reject(new Error(`pi stage exited ${code}: ${stderr.slice(0, 400)}`));
-			else {
-				// always record what the child actually ran at, even when nothing was asked
-				const used = readUsedLevel(sessionDir, sid);
-				if (usedOut) usedOut.level = used;
-				onEvent({ type: "shiko_thinking", asked: thinking, used });
-				resolve(finalText);
-			}
+			else resolve({ text: finalText, sid });
 		});
 	});
+	// always record what the child actually ran at, even when nothing was asked
+	const used = readUsedLevel(sessionDir, ran.sid);
+	if (usedOut) { usedOut.level = used; usedOut.sid = ran.sid; }
+	onEvent({ type: "shiko_thinking", asked: thinking, used });
+	// a reply cut open inside the envelope continues on the child's own session, and the warm
+	// llama slot keeps its prefix cached, so the continuation prefills almost free. A resume turn
+	// that cuts again is left to the salvage path rather than looping.
+	if (resumeSid || !ran.sid || !cutEnvelope(ran.text)) return ran.text;
+	onEvent({ type: "shiko_cut" });
+	try {
+		return ran.text + "\n" + await runPi(repo, sysFile, CONTINUE_PROMPT, model, signal, onEvent, sessionDir, parentSession, undefined, undefined, ran.sid);
+	} catch {
+		return ran.text;
+	}
 }
 
 // Small text-only pi call, no tools, to re-serialize a stage's near-miss output as valid JSON.
@@ -355,6 +367,54 @@ async function repairJson(repo: string, model: string | undefined, raw: string, 
 		});
 	});
 }
+
+// an envelope whose JSON never balanced, whether the model stopped mid-object or miscounted its
+// closers just before the end marker, the two shapes a small quantized child leaves behind.
+// Returns the still-open stack at the end of the envelope, or null when the brackets balance.
+function cutEnvelope(text: string): string[] | null {
+	const marked = text.indexOf("<<<SHIKO_JSON");
+	if (marked < 0) return null;
+	const start = text.indexOf("{", marked);
+	if (start < 0) return null;
+	const close = text.indexOf("SHIKO_JSON>>>", start);
+	const body = close >= 0 ? text.slice(start, close) : text.slice(start);
+	const stack: string[] = [];
+	let instr = false;
+	let esc = false;
+	for (const ch of body) {
+		if (instr) {
+			if (esc) esc = false;
+			else if (ch === "\\") esc = true;
+			else if (ch === '"') instr = false;
+			continue;
+		}
+		if (ch === '"') instr = true;
+		else if (ch === "{" || ch === "[") stack.push(ch);
+		else if ((ch === "}" || ch === "]") && stack.length) stack.pop();
+	}
+	return stack.length || instr ? stack : null;
+}
+
+// the last resort when no session can be resumed: close the open containers and parse what
+// arrived, which recovers every complete field but loses whatever the cut swallowed.
+function salvageClosed(text: string): unknown | null {
+	const stack = cutEnvelope(text);
+	if (!stack || !stack.length) return null;
+	const marked = text.indexOf("<<<SHIKO_JSON");
+	const start = text.indexOf("{", marked);
+	const close = text.indexOf("SHIKO_JSON>>>", start);
+	let fixed = (close >= 0 ? text.slice(start, close) : text.slice(start)).trimEnd();
+	for (const c of [...stack].reverse()) fixed += c === "[" ? "]" : "}";
+	try {
+		return JSON.parse(fixed);
+	} catch {
+		return null;
+	}
+}
+
+// a re-emit request beats strict continuation because a miscounted closer means the child thinks
+// it finished, so the correction turn asks it to write the whole envelope again from its context.
+const CONTINUE_PROMPT = "Your final JSON envelope was malformed or cut off, the object did not balance. Emit the complete corrected final JSON once more between the lines <<<SHIKO_JSON and SHIKO_JSON>>>, carrying every finding from your analysis into it. Write nothing outside the markers.";
 
 function extractJson(text: string): unknown | null {
 	const marked = text.indexOf("<<<SHIKO_JSON");
@@ -536,6 +596,8 @@ function makeTracker(onUpdate: UpdateFn | undefined, runDir: string) {
 		} else if (ev.type === "shiko_thinking") {
 			const text = levelText(ev.asked, ev.used);
 			if (text) report(`shiko ${name}: ${text}`);
+		} else if (ev.type === "shiko_cut") {
+			report(`shiko ${name}: the answer was cut open inside the envelope, its session was resumed once to finish it`);
 		}
 	};
 	const makeFleetFeed = (name: string) => (update: { content?: { type: string; text?: string }[]; details?: Record<string, any> }) => {
@@ -742,6 +804,25 @@ const fleetLevel = (text: string) => {
 	return m ? m[1].toLowerCase() : undefined;
 };
 
+// slice-of-pi children journal their session sidecars under the system temp dir, and their first
+// prompt names the stage task file, so a fleet child is found by scanning sidecars for that path.
+function findFleetChildSid(taskFile: string): { dir: string; sid: string } | null {
+	const dir = path.join(os.tmpdir(), "pi-slice-of-pi", String(process.getuid?.() ?? 0), "children");
+	if (!existsSync(dir)) return null;
+	for (const name of readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort().reverse()) {
+		let head = "";
+		try {
+			head = readFileSync(path.join(dir, name), "utf8").slice(0, 4000);
+		} catch {
+			continue;
+		}
+		if (!head.includes(taskFile)) continue;
+		const m = /_(.+)\.jsonl$/.exec(name);
+		if (m) return { dir, sid: m[1] };
+	}
+	return null;
+}
+
 // context-mode on any box replaces a tool result over 4 KB with a Cut stub carrying a ctx_search
 // call, so every child prompt teaches the child to read its own large files back instead of
 // giving up on the stub and emitting a hollow envelope
@@ -800,7 +881,22 @@ async function tryFleetStage(t: StageTask): Promise<FleetOutcome> {
 		.filter((c: { type: string }) => c.type === "text")
 		.map((c: { text?: string }) => c.text ?? "")
 		.join("\n"));
-	if (!res.isError && (res.details as { stillRunning?: boolean } | undefined)?.stillRunning !== true && text.includes("<<<SHIKO_JSON")) return { status: "ran", out: text };
+	if (!res.isError && (res.details as { stillRunning?: boolean } | undefined)?.stillRunning !== true && text.includes("<<<SHIKO_JSON")) {
+		// the same continue-on-cut applies here, since a fleet stage's child process runs on this box
+		// against a remote slot and journals its session in the local sidecar dir
+		if (cutEnvelope(text)) {
+			const child = findFleetChildSid(t.taskFile);
+			if (child) {
+				t.tracker.report(`shiko stage ${t.name}: envelope was cut open, resuming its session to finish it...`);
+				try {
+					text += "\n" + await runPi(t.repo, t.sysFile, CONTINUE_PROMPT, box, t.signal, t.tracker.makeEvent(`${t.name}-resume`), child.dir, t.parentSession, undefined, undefined, child.sid);
+				} catch {
+					/* the salvage path in the phase still sees everything that arrived */
+				}
+			}
+		}
+		return { status: "ran", out: text };
+	}
 	if (text.includes("delegation is off")) return { status: "off" };
 	if (res.isError && FLEET_BUSY_HEADS.some((h) => text.includes(h))) return { status: "busy" };
 	return { status: "dead" };
@@ -908,11 +1004,20 @@ async function phaseStage(runDir: string, stageName: string, ctx: ExtensionToolC
 			/* verify treats the raw output as an unparseable stage */
 		}
 	}
+	let salvaged = false;
+	if (!json && out.trim()) {
+		const salv = salvageClosed(out) as typeof json;
+		if (salv) {
+			json = salv;
+			salvaged = true;
+		}
+	}
 	const concerns = json?.concerns || [];
 	const dismissed = json?.dismissed_concerns || [];
 	// the first line keeps the running header's shape, so the block reads the same before and after
 	const lines = [`[${stageName}] via ${via}`, `stage ${stageName}: ${concerns.length} concern(s), ${dismissed.length} dismissal(s)`, ...concerns.map((c) => `- ${clip(String(c.description || ""), 160)}`), ...dismissed.map((d) => `- dismissed: ${clip(String(d.description || ""), 120)}`), ""];
 	lines.push(json ? `output: ${path.join(runDir, `OUT-${stageName}.txt`)}` : `no parseable JSON, raw output kept in OUT-${stageName}.txt`);
+	if (salvaged) lines.push("note: the envelope was closed by salvage at the cut point, everything past the cut is gone");
 	return { content: [{ type: "text", text: lines.join("\n") }], details: { phase: `stage ${stageName}`, tasks: [taskText(runDir, stageName)] } };
 }
 
@@ -976,6 +1081,13 @@ async function phaseVerify(runDir: string, parentSession: string, onUpdate?: Upd
 			} catch {
 				/* handled below */
 			}
+		}
+	}
+	if (!verifyJson || !arraysOk(verifyJson)) {
+		const salv = salvageClosed(verifyOut);
+		if (salv && arraysOk(salv)) {
+			verifyJson = salv;
+			tracker.report("shiko verify: the verdict envelope was closed by salvage at the cut point, the lost tail is gone");
 		}
 	}
 	if (!verifyJson || (verifyJson as any).__repair_failed || !arraysOk(verifyJson)) throw new Error(`verification stage produced no verdict JSON after retry; raw output in ${path.join(runDir, "OUT-verification.txt")} and OUT-verification-retry.txt`);
