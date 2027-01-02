@@ -4,6 +4,18 @@ All notable changes to pi-shiko are documented here. The release workflow
 prepends an entry per dispatch, generated from the conventional commit subjects
 since the previous tag, and publishes that same tree to npm.
 
+## [0.3.0] - 2027-01-02
+
+### Features
+
+- Self-heal cut and malformed stage envelopes
+- Add a thinking knob for every stage child
+
+### Bug fixes
+
+- Never pin a fleet box the /fleet allowlist excludes
+- Bound stage children by silence instead of wall clock
+
 ## [0.2.1] - 2026-12-31
 
 ### Bug fixes
