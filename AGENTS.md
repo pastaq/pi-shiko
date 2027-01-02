@@ -139,7 +139,8 @@ cannot be unstored, only rewritten.
 - Config is environment only, no config file. `SHIKO_PARALLEL` is the deep-verify pass fan-out inside `verify`,
   since stage calls themselves spread through pi's parallel tool execution. `SHIKO_MAX_CHILDREN` is the
   global child budget, default 8 so parallel stages plus repairs fit, `SHIKO_STAGE_TIMEOUT_MIN` is the per-stage
-  wall clock in minutes, `SHIKO_THINKING` sets the thinking level every stage child runs at, `SHIKO_NE_CHILDREN` makes children load zero extensions instead of forwarding
+  idle window in minutes, killing a child that went silent rather than cutting a slow but living run, while a
+  fleet wait runs to a far ceiling and releases only when the pushed stdout tail stops changing, `SHIKO_THINKING` sets the thinking level every stage child runs at, `SHIKO_NE_CHILDREN` makes children load zero extensions instead of forwarding
   permission asks to the parent session.
 - The dev install is two symlinks, `~/.pi/agent/extensions/shiko.ts` and `~/.pi/agent/prompts/shiko.md`, and
   `/reload` picks up changes to either. A `pi install` of the package is the published path.

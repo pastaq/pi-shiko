@@ -64,7 +64,7 @@ Sashiko's local review protocol against commits in the current repository:
 | `SHIKO_PARALLEL` | how many deep-verify passes run at once inside `verify` (default 3). Stage calls fan out through pi's own parallel tool execution and the fleet queue. |
 | `SHIKO_LOCAL_STAGES` | set to skip fleet dispatch and run every stage as a local child, one at a time. |
 | `SHIKO_MAX_CHILDREN` | global cap on live child processes across all runs (default 8) |
-| `SHIKO_STAGE_TIMEOUT_MIN` | wall clock per stage child in minutes (default 45) |
+| `SHIKO_STAGE_TIMEOUT_MIN` | idle minutes per stage child, a child is killed on silence rather than on elapsed time (default 15) |
 | `SHIKO_NE_CHILDREN` | set it and stage children load zero extensions (unattended runs, see below) |
 | `SHIKO_THINKING` | thinking level for every stage child, same values as the `thinking` option, the option wins |
 

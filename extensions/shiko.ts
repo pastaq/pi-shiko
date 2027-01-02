@@ -264,7 +264,10 @@ async function runPi(
 	// Headless escape hatch, children load no extensions so a permission ask has no UI to stall an unattended run.
 	if (process.env.SHIKO_NE_CHILDREN) args.push("--no-extensions");
 	args.push(userPrompt);
-	const timeoutMin = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45);
+	// a healthy child streams constantly, so silence rather than elapsed time is the honest sign
+	// of a wedge, and a slow but living run is never cut. An unattended ask waiting on a human
+	// answer is the one long silence that is legitimate, so raise this knob when reviewing interactively.
+	const idleMs = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 15) * 60_000;
 	await acquireChildSlot(signal);
 	const ran = await new Promise<{ text: string; sid: string }>((resolve, reject) => {
 		// stdin ignored: pi -p waits for EOF on an open piped stdin and would hang.
@@ -277,12 +280,18 @@ async function runPi(
 		let finalText = "";
 		let sid = "";
 		const kill = () => child.kill("SIGTERM");
-		const timer = setTimeout(() => {
-			kill();
-			reject(new Error(`stage run timed out after ${timeoutMin} min`));
-		}, timeoutMin * 60_000);
+		let timer: ReturnType<typeof setTimeout>;
+		const arm = () => {
+			clearTimeout(timer);
+			timer = setTimeout(() => {
+				kill();
+				reject(new Error(`stage went silent for ${idleMs / 60_000} min`));
+			}, idleMs);
+		};
+		arm();
 		signal?.addEventListener("abort", kill);
 		child.stdout.on("data", (d) => {
+			arm();
 			buffer += d;
 			let nl;
 			while ((nl = buffer.indexOf("\n")) >= 0) {
@@ -303,7 +312,10 @@ async function runPi(
 				onEvent(ev);
 			}
 		});
-		child.stderr.on("data", (d) => (stderr += d));
+		child.stderr.on("data", (d) => {
+			arm();
+			stderr += d;
+		});
 		child.on("error", (e) => {
 			liveChildren.delete(child);
 			clearTimeout(timer);
@@ -871,10 +883,36 @@ async function tryFleetStage(t: StageTask): Promise<FleetOutcome> {
 		"End your reply with the JSON object between the <<<SHIKO_JSON and SHIKO_JSON>>> markers and write nothing after it.",
 		STUB_RECOVER,
 	].join(" ");
-	const waitSeconds = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 45) * 60;
+	// slice-of-pi pushes the child's stdout tail whenever bytes flow, so an unchanged feed for the
+	// idle window means the child went silent and the wait is released as a dead worker instead of
+	// duplicating a healthy stage, while the outer wait only ends at a far ceiling
+	const idleMs = num(process.env.SHIKO_STAGE_TIMEOUT_MIN, 15) * 60_000;
+	const stall = new AbortController();
+	let stallTimer: ReturnType<typeof setTimeout>;
+	let lastFeed = "";
+	const armStall = () => {
+		clearTimeout(stallTimer);
+		stallTimer = setTimeout(() => stall.abort(), idleMs);
+	};
+	armStall();
+	const onUpdate = (u: { content?: { type: string; text?: string }[]; details?: Record<string, any> }) => {
+		const p = JSON.stringify(u);
+		if (p !== lastFeed) {
+			lastFeed = p;
+			armStall();
+		}
+		t.tracker.makeFleetFeed(t.name)(u);
+	};
+	const waitSeconds = 240 * 60;
 	const toolArgs: Record<string, unknown> = { task, wait: true, wait_seconds: waitSeconds, cwd: t.repo, model: box };
 	if (t.thinking) toolArgs.thinking = t.thinking;
-	const raw = await t.ctx.executeTool(FLEET_TOOL, toolArgs, { onUpdate: t.tracker.makeFleetFeed(t.name), signal: t.signal });
+	const signals = [t.signal, stall.signal].filter((s): s is AbortSignal => s !== undefined);
+	let raw: unknown;
+	try {
+		raw = await t.ctx.executeTool(FLEET_TOOL, toolArgs, { onUpdate, signal: AbortSignal.any(signals) });
+	} finally {
+		clearTimeout(stallTimer);
+	}
 	// executeTool answers with a wrapper, the actual tool result sits under a result field
 	const res = (raw as { result?: typeof raw })?.result ?? raw;
 	const text = await uncutText(t.ctx, (res.content ?? [])
