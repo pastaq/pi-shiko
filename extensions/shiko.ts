@@ -787,6 +787,8 @@ type FleetOutcome = { status: "ran"; out: string } | { status: "busy" } | { stat
 
 // slice-of-pi's fleet_status prints one state line per box, pick the first idle leasable box that
 // no live stage already pins. fleet_status stays the only health truth, this only reads it.
+// The /fleet allowlist is a human decision about which boxes may run children and it outranks a
+// transient idle state, yet it is marked only in the ranked table, so read the excluded rows there.
 async function pickFleetBox(ctx: ExtensionToolContext): Promise<string | null> {
 	const raw = await ctx.executeTool("fleet_status", {});
 	const res = (raw as { result?: typeof raw })?.result ?? raw;
@@ -794,13 +796,18 @@ async function pickFleetBox(ctx: ExtensionToolContext): Promise<string | null> {
 		.filter((c: { type: string }) => c.type === "text")
 		.map((c: { text?: string }) => c.text ?? "")
 		.join("\n");
+	const offAllow = new Set<string>();
+	for (const line of text.split("\n")) {
+		const ex = /^\s*-\s+(\S+)\b.*EXCLUDED: off the \/fleet allowlist/.exec(line);
+		if (ex) offAllow.add(ex[1]);
+	}
 	const held = new Set(busyFleetBoxes.values());
 	// slice-of-pi refuses a fleet child on the session's own box, so never pin it, even when it
 	// briefly looks idle between turns; the own server still takes stages through the local path
 	const ownBox = /\(model ([^/\s]+)/.exec(text)?.[1];
 	for (const line of text.split("\n")) {
 		const m = /^(\S+): idle /.exec(line);
-		if (!m || line.includes("not leasable") || m[1] === ownBox || held.has(m[1])) continue;
+		if (!m || line.includes("not leasable") || m[1] === ownBox || held.has(m[1]) || offAllow.has(m[1])) continue;
 		return m[1];
 	}
 	return null;
@@ -984,7 +991,9 @@ async function dispatchStage(t: StageTask) {
 			pumpStages();
 			return;
 		}
-		// busy means no endpoint was free, so try the one local worker next
+		// busy means no endpoint was free, so replace the stale pinned line before falling to the
+		// one local worker, a block still naming a refused pin reads like a stuck stage otherwise
+		t.tracker.report(`shiko stage ${t.name}: no fleet endpoint took the pin, queued for the local endpoint...`);
 	}
 	if (localBusy) {
 		t.dispatching = false;

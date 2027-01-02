@@ -81,7 +81,8 @@ cannot be unstored, only rewritten.
   click-expandable block.
 - Stages join one shared queue and the pump keeps each worker at exactly one task. Each stage pins one
   idle box picked from `fleet_status` via the `model` param, never the session's own provider since
-  slice-of-pi rejects own-box fleet children, and a box holding a live stage is never pinned twice. A
+  slice-of-pi rejects own-box fleet children, never a box off the `/fleet` allowlist because that
+  human decision outranks an idle state, and a box holding a live stage is never pinned twice. A
   finished box is handed to the next queued stage, one local child runs at a time on the own server,
   and a dead worker's stage rejoins the queue for another box instead of falling off.
 - A stage block's collapsed line is status only, never a cut-off thinking stream. Local children keep their full
